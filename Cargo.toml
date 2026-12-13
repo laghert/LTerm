@@ -1,0 +1,41 @@
+[package]
+name = "lterm"
+version = "0.1.0"
+edition = "2024"
+description = "GPU-accelerated libadwaita terminal emulator in Rust (also invokable as crystal-term)"
+authors = ["Laghert"]
+default-run = "lterm"
+
+[lib]
+name = "lterm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lterm"
+path = "src/bin/lterm.rs"
+
+[[bin]]
+name = "crystal-term"
+path = "src/bin/crystal-term.rs"
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_16"] }
+libadwaita = { version = "0.9", features = ["v1_6"] }
+alacritty_terminal = "0.26"
+cosmic-text = "0.19"
+glow = "0.18"
+futures-channel = "0.3"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+dirs = "6"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+strip = true
