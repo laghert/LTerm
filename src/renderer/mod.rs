@@ -1,6 +1,7 @@
 pub mod atlas;
 
 use std::ffi::CString;
+use std::sync::OnceLock;
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{RenderableCursor, Term};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
@@ -10,6 +11,17 @@ use crate::config::{Config, CursorStyle};
 use crate::terminal::EventProxy;
 use crate::themes::{RgbColor, Theme};
 use atlas::{CellMetrics, GlyphAtlas, GlyphKey};
+
+#[derive(Debug, Clone, Copy)]
+struct RenderCell {
+    line: i32,
+    col: usize,
+    c: char,
+    fg: AnsiColor,
+    bg: AnsiColor,
+    flags: CellFlags,
+    is_selected: bool,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -32,23 +44,33 @@ pub struct GpuRenderer {
     u_gamma: glow::UniformLocation,
     u_crt: glow::UniformLocation,
     bg_program: glow::Program,
-    bg_u_viewport: glow::UniformLocation,
-    bg_u_accent: glow::UniformLocation,
-    bg_u_shader: glow::UniformLocation,
-    bg_u_has_tex: glow::UniformLocation,
-    bg_u_tex: glow::UniformLocation,
-    bg_u_tex_opacity: glow::UniformLocation,
+    bg_u_viewport: Option<glow::UniformLocation>,
+    bg_u_accent: Option<glow::UniformLocation>,
+    bg_u_shader: Option<glow::UniformLocation>,
+    bg_u_has_tex: Option<glow::UniformLocation>,
+    bg_u_tex: Option<glow::UniformLocation>,
+    bg_u_tex_opacity: Option<glow::UniformLocation>,
     bg_texture: Option<glow::Texture>,
     bg_image_path_loaded: String,
     pub atlas: GlyphAtlas,
+    cells_buf: Vec<RenderCell>,
     bg_instances: Vec<QuadInstance>,
     fg_instances: Vec<QuadInstance>,
 }
 
-fn open_gl_loader() -> Box<dyn FnMut(&str) -> *const std::ffi::c_void> {
-    unsafe {
+struct GlHandles {
+    egl_get_proc: Option<unsafe extern "C" fn(*const libc::c_char) -> *const std::ffi::c_void>,
+    glx_get_proc: Option<unsafe extern "C" fn(*const libc::c_char) -> *const std::ffi::c_void>,
+    gl_lib: usize,
+    gles_lib: usize,
+}
+
+static GL_HANDLES: OnceLock<GlHandles> = OnceLock::new();
+
+fn gl_handles() -> &'static GlHandles {
+    GL_HANDLES.get_or_init(|| unsafe {
         let egl = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        let egl_get_proc: Option<unsafe extern "C" fn(*const libc::c_char) -> *const libc::c_void> =
+        let egl_get_proc: Option<unsafe extern "C" fn(*const libc::c_char) -> *const std::ffi::c_void> =
             if !egl.is_null() {
                 let sym = libc::dlsym(egl, c"eglGetProcAddress".as_ptr());
                 if !sym.is_null() {
@@ -61,7 +83,7 @@ fn open_gl_loader() -> Box<dyn FnMut(&str) -> *const std::ffi::c_void> {
             };
 
         let gl_lib = libc::dlopen(c"libGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        let glx_get_proc: Option<unsafe extern "C" fn(*const libc::c_char) -> *const libc::c_void> =
+        let glx_get_proc: Option<unsafe extern "C" fn(*const libc::c_char) -> *const std::ffi::c_void> =
             if !gl_lib.is_null() {
                 let sym = libc::dlsym(gl_lib, c"glXGetProcAddressARB".as_ptr());
                 if !sym.is_null() {
@@ -75,34 +97,48 @@ fn open_gl_loader() -> Box<dyn FnMut(&str) -> *const std::ffi::c_void> {
 
         let gles_lib = libc::dlopen(c"libGLESv2.so.2".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
 
-        Box::new(move |name: &str| {
-            let cname = CString::new(name).unwrap();
-            if let Some(f) = egl_get_proc {
+        GlHandles {
+            egl_get_proc,
+            glx_get_proc,
+            gl_lib: gl_lib as usize,
+            gles_lib: gles_lib as usize,
+        }
+    })
+}
+
+fn open_gl_loader() -> impl FnMut(&str) -> *const std::ffi::c_void {
+    let handles = gl_handles();
+    move |name: &str| {
+        let Ok(cname) = CString::new(name) else {
+            return std::ptr::null();
+        };
+        unsafe {
+            if let Some(f) = handles.egl_get_proc {
                 let p = f(cname.as_ptr());
                 if !p.is_null() {
                     return p;
                 }
             }
-            if let Some(f) = glx_get_proc {
+            if let Some(f) = handles.glx_get_proc {
                 let p = f(cname.as_ptr());
                 if !p.is_null() {
                     return p;
                 }
             }
-            if !gl_lib.is_null() {
-                let p = libc::dlsym(gl_lib, cname.as_ptr());
+            if handles.gl_lib != 0 {
+                let p = libc::dlsym(handles.gl_lib as *mut libc::c_void, cname.as_ptr());
                 if !p.is_null() {
                     return p;
                 }
             }
-            if !gles_lib.is_null() {
-                let p = libc::dlsym(gles_lib, cname.as_ptr());
+            if handles.gles_lib != 0 {
+                let p = libc::dlsym(handles.gles_lib as *mut libc::c_void, cname.as_ptr());
                 if !p.is_null() {
                     return p;
                 }
             }
-            std::ptr::null()
-        })
+        }
+        std::ptr::null()
     }
 }
 
@@ -321,12 +357,12 @@ void main() {{
             prog
         };
 
-        let bg_u_viewport = unsafe { gl.get_uniform_location(bg_program, "u_viewport").unwrap() };
-        let bg_u_accent = unsafe { gl.get_uniform_location(bg_program, "u_accent").unwrap() };
-        let bg_u_shader = unsafe { gl.get_uniform_location(bg_program, "u_shader").unwrap() };
-        let bg_u_has_tex = unsafe { gl.get_uniform_location(bg_program, "u_has_tex").unwrap() };
-        let bg_u_tex = unsafe { gl.get_uniform_location(bg_program, "u_tex").unwrap() };
-        let bg_u_tex_opacity = unsafe { gl.get_uniform_location(bg_program, "u_tex_opacity").unwrap() };
+        let bg_u_viewport = unsafe { gl.get_uniform_location(bg_program, "u_viewport") };
+        let bg_u_accent = unsafe { gl.get_uniform_location(bg_program, "u_accent") };
+        let bg_u_shader = unsafe { gl.get_uniform_location(bg_program, "u_shader") };
+        let bg_u_has_tex = unsafe { gl.get_uniform_location(bg_program, "u_has_tex") };
+        let bg_u_tex = unsafe { gl.get_uniform_location(bg_program, "u_tex") };
+        let bg_u_tex_opacity = unsafe { gl.get_uniform_location(bg_program, "u_tex_opacity") };
 
         Ok(Self {
             gl,
@@ -347,6 +383,7 @@ void main() {{
             bg_texture: None,
             bg_image_path_loaded: String::new(),
             atlas,
+            cells_buf: Vec::with_capacity(4096),
             bg_instances: Vec::with_capacity(4096),
             fg_instances: Vec::with_capacity(4096),
         })
@@ -480,250 +517,275 @@ void main() {{
         let cursor = content.cursor;
         let colors = content.colors;
 
-        // Collect visible cells so we can shape ligature runs across adjacent operator cells
-        let mut cells: Vec<_> = content.display_iter.collect();
-        let len = cells.len();
-        let mut idx = 0;
-
-        while idx < len {
-            let indexed = &cells[idx];
+        // Reuse buffer across frames to avoid per-frame allocations
+        self.cells_buf.clear();
+        for indexed in content.display_iter {
             let point = indexed.point;
             let cell = indexed.cell;
+            let is_selected = selection
+                .as_ref()
+                .is_some_and(|sel| sel.contains_cell(&indexed, point, cursor.shape));
+            self.cells_buf.push(RenderCell {
+                line: point.line.0,
+                col: point.column.0,
+                c: cell.c,
+                fg: cell.fg,
+                bg: cell.bg,
+                flags: cell.flags,
+                is_selected,
+            });
+        }
 
-            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
-                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
-            {
-                idx += 1;
-                continue;
-            }
+        // If the atlas overflowed previously, clear it cleanly before building quads.
+        self.atlas.reset_if_full(&self.gl);
 
-            let row = point.line.0 + display_offset;
-            if row < 0 {
-                idx += 1;
-                continue;
-            }
+        for attempt in 0..2 {
+            self.bg_instances.clear();
+            self.fg_instances.clear();
 
-            // Detect ligature run if enabled
-            let mut run_len = 1usize;
-            if config.enable_ligatures
-                && !cell.flags.contains(CellFlags::WIDE_CHAR)
-                && is_ligature_char(cell.c)
-            {
-                let mut k = idx + 1;
-                while k < len && run_len < 8 {
-                    let next = &cells[k];
-                    if next.point.line == point.line
-                        && next.point.column.0 == point.column.0 + run_len
-                        && !next.cell.flags.contains(CellFlags::WIDE_CHAR)
-                        && next.cell.fg == cell.fg
-                        && next.cell.flags == cell.flags
-                        && is_ligature_char(next.cell.c)
-                    {
-                        run_len += 1;
-                        k += 1;
-                    } else {
-                        break;
+            let len = self.cells_buf.len();
+            let mut idx = 0;
+
+            while idx < len {
+                let cell = self.cells_buf[idx];
+
+                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    idx += 1;
+                    continue;
+                }
+
+                let row = cell.line + display_offset;
+                if row < 0 {
+                    idx += 1;
+                    continue;
+                }
+
+                // Detect ligature run if enabled
+                let mut run_len = 1usize;
+                if config.enable_ligatures
+                    && !cell.flags.contains(CellFlags::WIDE_CHAR)
+                    && is_ligature_char(cell.c)
+                {
+                    let mut k = idx + 1;
+                    while k < len && run_len < 8 {
+                        let next = self.cells_buf[k];
+                        if next.line == cell.line
+                            && next.col == cell.col + run_len
+                            && !next.flags.contains(CellFlags::WIDE_CHAR)
+                            && next.fg == cell.fg
+                            && next.flags == cell.flags
+                            && is_ligature_char(next.c)
+                        {
+                            run_len += 1;
+                            k += 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
-            }
 
-            if run_len >= 2 {
-                let mut seq_str = String::with_capacity(run_len);
-                for offset in 0..run_len {
-                    let c_idx = &cells[idx + offset];
-                    let p = c_idx.point;
-                    let c = c_idx.cell;
-                    seq_str.push(c.c);
+                if run_len >= 2 {
+                    let mut seq_str = String::with_capacity(run_len);
+                    for offset in 0..run_len {
+                        let c = self.cells_buf[idx + offset];
+                        seq_str.push(c.c);
 
-                    let x = pad_x + p.column.0 as f32 * cw;
-                    let y = pad_y + row as f32 * ch;
-                    let is_selected = selection
-                        .as_ref()
-                        .is_some_and(|sel| sel.contains_cell(c_idx, p, cursor.shape));
+                        let x = pad_x + c.col as f32 * cw;
+                        let y = pad_y + row as f32 * ch;
+
+                        let mut fg = Self::resolve_color(
+                            c.fg,
+                            theme,
+                            colors,
+                            false,
+                            c.flags.contains(CellFlags::BOLD),
+                            config.bold_is_bright,
+                        );
+                        let mut bg = Self::resolve_color(c.bg, theme, colors, true, false, false);
+                        if c.flags.contains(CellFlags::INVERSE) {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        let has_explicit_bg = !matches!(c.bg, AnsiColor::Named(NamedColor::Background))
+                            || c.flags.contains(CellFlags::INVERSE);
+                        if c.is_selected {
+                            bg = theme.selection_bg;
+                        }
+                        if c.is_selected || has_explicit_bg {
+                            self.bg_instances.push(QuadInstance {
+                                pos: [x, y],
+                                size: [cw, ch],
+                                uv_pos: [0.0, 0.0],
+                                uv_size: [0.0, 0.0],
+                                color: bg.to_f32_rgba(if c.is_selected { 0.92 } else { 1.0 }),
+                                mode: 0.0,
+                            });
+                        }
+                        let is_link = hovered_link.is_some_and(|(hl, sc, ec)| {
+                            hl == c.line && c.col >= sc && c.col <= ec
+                        });
+                        if is_link || c.flags.intersects(CellFlags::UNDERLINE | CellFlags::DOUBLE_UNDERLINE | CellFlags::UNDERCURL) {
+                            let ucol = if is_link { theme.accent } else { fg };
+                            self.fg_instances.push(QuadInstance {
+                                pos: [x, y + metrics.underline_offset],
+                                size: [cw, metrics.stroke_thickness],
+                                uv_pos: [0.0, 0.0],
+                                uv_size: [0.0, 0.0],
+                                color: ucol.to_f32_rgba(1.0),
+                                mode: 0.0,
+                            });
+                        }
+                    }
 
                     let mut fg = Self::resolve_color(
-                        c.fg,
+                        cell.fg,
                         theme,
                         colors,
                         false,
-                        c.flags.contains(CellFlags::BOLD),
+                        cell.flags.contains(CellFlags::BOLD),
                         config.bold_is_bright,
                     );
-                    let mut bg = Self::resolve_color(c.bg, theme, colors, true, false, false);
-                    if c.flags.contains(CellFlags::INVERSE) {
-                        std::mem::swap(&mut fg, &mut bg);
+                    if cell.flags.contains(CellFlags::INVERSE) {
+                        fg = Self::resolve_color(cell.bg, theme, colors, true, false, false);
                     }
-                    let has_explicit_bg = !matches!(c.bg, AnsiColor::Named(NamedColor::Background))
-                        || c.flags.contains(CellFlags::INVERSE);
-                    if is_selected {
-                        bg = theme.selection_bg;
+                    if cell.flags.contains(CellFlags::DIM) {
+                        fg.r = (fg.r as f32 * 0.65) as u8;
+                        fg.g = (fg.g as f32 * 0.65) as u8;
+                        fg.b = (fg.b as f32 * 0.65) as u8;
                     }
-                    if is_selected || has_explicit_bg {
-                        self.bg_instances.push(QuadInstance {
-                            pos: [x, y],
-                            size: [cw, ch],
-                            uv_pos: [0.0, 0.0],
-                            uv_size: [0.0, 0.0],
-                            color: bg.to_f32_rgba(if is_selected { 0.92 } else { 1.0 }),
-                            mode: 0.0,
-                        });
+
+                    let base_x = pad_x + cell.col as f32 * cw;
+                    let base_y = pad_y + row as f32 * ch;
+                    let glyphs = self.atlas.get_or_insert_sequence(
+                        &self.gl,
+                        &seq_str,
+                        cell.flags.contains(CellFlags::BOLD),
+                        cell.flags.contains(CellFlags::ITALIC),
+                    );
+                    for (gx_off, glyph) in glyphs {
+                        if glyph.width > 0.0 && glyph.height > 0.0 {
+                            self.fg_instances.push(QuadInstance {
+                                pos: [base_x + gx_off + glyph.left, base_y + metrics.ascent - glyph.top],
+                                size: [glyph.width, glyph.height],
+                                uv_pos: [glyph.uv_x, glyph.uv_y],
+                                uv_size: [glyph.uv_w, glyph.uv_h],
+                                color: fg.to_f32_rgba(1.0),
+                                mode: if glyph.is_color { 2.0 } else { 1.0 },
+                            });
+                        }
                     }
-                    let is_link = hovered_link.is_some_and(|(hl, sc, ec)| {
-                        hl == p.line.0 && p.column.0 >= sc && p.column.0 <= ec
-                    });
-                    if is_link || c.flags.intersects(CellFlags::UNDERLINE | CellFlags::DOUBLE_UNDERLINE | CellFlags::UNDERCURL) {
-                        let ucol = if is_link { theme.accent } else { fg };
-                        self.fg_instances.push(QuadInstance {
-                            pos: [x, y + metrics.underline_offset],
-                            size: [cw, metrics.stroke_thickness],
-                            uv_pos: [0.0, 0.0],
-                            uv_size: [0.0, 0.0],
-                            color: ucol.to_f32_rgba(1.0),
-                            mode: 0.0,
-                        });
+
+                    if self.atlas.is_full() && attempt == 0 {
+                        self.atlas.reset_if_full(&self.gl);
+                        break;
                     }
+
+                    idx += run_len;
+                    continue;
                 }
 
-                let mut fg = Self::resolve_color(
-                    cell.fg,
-                    theme,
-                    colors,
-                    false,
-                    cell.flags.contains(CellFlags::BOLD),
-                    config.bold_is_bright,
-                );
+                let col = cell.col;
+                let x = pad_x + col as f32 * cw;
+                let y = pad_y + row as f32 * ch;
+                let cell_span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                    2.0
+                } else {
+                    1.0
+                };
+
+                let mut fg = Self::resolve_color(cell.fg, theme, colors, false, cell.flags.contains(CellFlags::BOLD), config.bold_is_bright);
+                let mut bg = Self::resolve_color(cell.bg, theme, colors, true, false, false);
+
                 if cell.flags.contains(CellFlags::INVERSE) {
-                    fg = Self::resolve_color(cell.bg, theme, colors, true, false, false);
+                    std::mem::swap(&mut fg, &mut bg);
                 }
+
                 if cell.flags.contains(CellFlags::DIM) {
                     fg.r = (fg.r as f32 * 0.65) as u8;
                     fg.g = (fg.g as f32 * 0.65) as u8;
                     fg.b = (fg.b as f32 * 0.65) as u8;
                 }
 
-                let base_x = pad_x + point.column.0 as f32 * cw;
-                let base_y = pad_y + row as f32 * ch;
-                let glyphs = self.atlas.get_or_insert_sequence(
-                    &self.gl,
-                    &seq_str,
-                    cell.flags.contains(CellFlags::BOLD),
-                    cell.flags.contains(CellFlags::ITALIC),
-                );
-                for (gx_off, glyph) in glyphs {
-                    if glyph.width > 0.0 && glyph.height > 0.0 {
-                        self.fg_instances.push(QuadInstance {
-                            pos: [base_x + gx_off + glyph.left, base_y + metrics.ascent - glyph.top],
-                            size: [glyph.width, glyph.height],
-                            uv_pos: [glyph.uv_x, glyph.uv_y],
-                            uv_size: [glyph.uv_w, glyph.uv_h],
-                            color: fg.to_f32_rgba(1.0),
-                            mode: if glyph.is_color { 2.0 } else { 1.0 },
-                        });
+                let has_explicit_bg = !matches!(cell.bg, AnsiColor::Named(NamedColor::Background))
+                    || cell.flags.contains(CellFlags::INVERSE);
+
+                if cell.is_selected {
+                    bg = theme.selection_bg;
+                    if let Some(sfg) = theme.selection_fg {
+                        fg = sfg;
                     }
                 }
 
-                idx += run_len;
-                continue;
-            }
-
-            let col = point.column.0;
-            let x = pad_x + col as f32 * cw;
-            let y = pad_y + row as f32 * ch;
-            let cell_span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
-                2.0
-            } else {
-                1.0
-            };
-
-            let is_selected = selection
-                .as_ref()
-                .is_some_and(|sel| sel.contains_cell(indexed, point, cursor.shape));
-
-            let mut fg = Self::resolve_color(cell.fg, theme, colors, false, cell.flags.contains(CellFlags::BOLD), config.bold_is_bright);
-            let mut bg = Self::resolve_color(cell.bg, theme, colors, true, false, false);
-
-            if cell.flags.contains(CellFlags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-
-            if cell.flags.contains(CellFlags::DIM) {
-                fg.r = (fg.r as f32 * 0.65) as u8;
-                fg.g = (fg.g as f32 * 0.65) as u8;
-                fg.b = (fg.b as f32 * 0.65) as u8;
-            }
-
-            let has_explicit_bg = !matches!(cell.bg, AnsiColor::Named(NamedColor::Background))
-                || cell.flags.contains(CellFlags::INVERSE);
-
-            if is_selected {
-                bg = theme.selection_bg;
-                if let Some(sfg) = theme.selection_fg {
-                    fg = sfg;
+                if cell.is_selected || has_explicit_bg {
+                    self.bg_instances.push(QuadInstance {
+                        pos: [x, y],
+                        size: [cw * cell_span, ch],
+                        uv_pos: [0.0, 0.0],
+                        uv_size: [0.0, 0.0],
+                        color: bg.to_f32_rgba(if cell.is_selected { 0.92 } else { 1.0 }),
+                        mode: 0.0,
+                    });
                 }
-            }
 
-            if is_selected || has_explicit_bg {
-                self.bg_instances.push(QuadInstance {
-                    pos: [x, y],
-                    size: [cw * cell_span, ch],
-                    uv_pos: [0.0, 0.0],
-                    uv_size: [0.0, 0.0],
-                    color: bg.to_f32_rgba(if is_selected { 0.92 } else { 1.0 }),
-                    mode: 0.0,
+                let is_link = hovered_link.is_some_and(|(hl, sc, ec)| {
+                    hl == cell.line && col >= sc && col <= ec
                 });
-            }
 
-            let is_link = hovered_link.is_some_and(|(hl, sc, ec)| {
-                hl == point.line.0 && col >= sc && col <= ec
-            });
+                // Decorations: underline / strikeout / hovered link
+                if is_link || cell.flags.intersects(CellFlags::UNDERLINE | CellFlags::DOUBLE_UNDERLINE | CellFlags::UNDERCURL | CellFlags::DOTTED_UNDERLINE | CellFlags::DASHED_UNDERLINE) {
+                    let ucol = if is_link { theme.accent } else { fg };
+                    self.fg_instances.push(QuadInstance {
+                        pos: [x, y + metrics.underline_offset],
+                        size: [cw * cell_span, metrics.stroke_thickness],
+                        uv_pos: [0.0, 0.0],
+                        uv_size: [0.0, 0.0],
+                        color: ucol.to_f32_rgba(1.0),
+                        mode: 0.0,
+                    });
+                }
+                if cell.flags.contains(CellFlags::STRIKEOUT) {
+                    self.fg_instances.push(QuadInstance {
+                        pos: [x, y + metrics.strikeout_offset],
+                        size: [cw * cell_span, metrics.stroke_thickness],
+                        uv_pos: [0.0, 0.0],
+                        uv_size: [0.0, 0.0],
+                        color: fg.to_f32_rgba(1.0),
+                        mode: 0.0,
+                    });
+                }
 
-            // Decorations: underline / strikeout / hovered link
-            if is_link || cell.flags.intersects(CellFlags::UNDERLINE | CellFlags::DOUBLE_UNDERLINE | CellFlags::UNDERCURL | CellFlags::DOTTED_UNDERLINE | CellFlags::DASHED_UNDERLINE) {
-                let ucol = if is_link { theme.accent } else { fg };
-                self.fg_instances.push(QuadInstance {
-                    pos: [x, y + metrics.underline_offset],
-                    size: [cw * cell_span, metrics.stroke_thickness],
-                    uv_pos: [0.0, 0.0],
-                    uv_size: [0.0, 0.0],
-                    color: ucol.to_f32_rgba(1.0),
-                    mode: 0.0,
-                });
-            }
-            if cell.flags.contains(CellFlags::STRIKEOUT) {
-                self.fg_instances.push(QuadInstance {
-                    pos: [x, y + metrics.strikeout_offset],
-                    size: [cw * cell_span, metrics.stroke_thickness],
-                    uv_pos: [0.0, 0.0],
-                    uv_size: [0.0, 0.0],
-                    color: fg.to_f32_rgba(1.0),
-                    mode: 0.0,
-                });
-            }
-
-            if !cell.flags.contains(CellFlags::HIDDEN) && cell.c != ' ' && cell.c != '\0' {
-                let key = GlyphKey {
-                    ch: cell.c,
-                    bold: cell.flags.contains(CellFlags::BOLD),
-                    italic: cell.flags.contains(CellFlags::ITALIC),
-                };
-                if let Some(glyph) = self.atlas.get_or_insert(&self.gl, key) {
-                    if glyph.width > 0.0 && glyph.height > 0.0 {
-                        let gx = x + glyph.left;
-                        let gy = y + metrics.ascent - glyph.top;
-                        self.fg_instances.push(QuadInstance {
-                            pos: [gx, gy],
-                            size: [glyph.width, glyph.height],
-                            uv_pos: [glyph.uv_x, glyph.uv_y],
-                            uv_size: [glyph.uv_w, glyph.uv_h],
-                            color: fg.to_f32_rgba(1.0),
-                            mode: if glyph.is_color { 2.0 } else { 1.0 },
-                        });
+                if !cell.flags.contains(CellFlags::HIDDEN) && cell.c != ' ' && cell.c != '\0' {
+                    let key = GlyphKey {
+                        ch: cell.c,
+                        bold: cell.flags.contains(CellFlags::BOLD),
+                        italic: cell.flags.contains(CellFlags::ITALIC),
+                    };
+                    if let Some(glyph) = self.atlas.get_or_insert(&self.gl, key) {
+                        if glyph.width > 0.0 && glyph.height > 0.0 {
+                            let gx = x + glyph.left;
+                            let gy = y + metrics.ascent - glyph.top;
+                            self.fg_instances.push(QuadInstance {
+                                pos: [gx, gy],
+                                size: [glyph.width, glyph.height],
+                                uv_pos: [glyph.uv_x, glyph.uv_y],
+                                uv_size: [glyph.uv_w, glyph.uv_h],
+                                color: fg.to_f32_rgba(1.0),
+                                mode: if glyph.is_color { 2.0 } else { 1.0 },
+                            });
+                        }
+                    } else if self.atlas.is_full() && attempt == 0 {
+                        self.atlas.reset_if_full(&self.gl);
+                        break;
                     }
                 }
+                idx += 1;
             }
-            idx += 1;
+
+            if idx >= len || !self.atlas.is_full() {
+                break;
+            }
         }
-        cells.clear();
 
         // Cursor rendering
         self.push_cursor(
@@ -771,13 +833,25 @@ void main() {{
 
             if config.bg_shader || self.bg_texture.is_some() {
                 self.gl.use_program(Some(self.bg_program));
-                self.gl.uniform_2_f32(Some(&self.bg_u_viewport), vw, vh);
+                if let Some(loc) = &self.bg_u_viewport {
+                    self.gl.uniform_2_f32(Some(loc), vw, vh);
+                }
                 let acc = theme.accent.to_f32_rgba(1.0);
-                self.gl.uniform_3_f32(Some(&self.bg_u_accent), acc[0], acc[1], acc[2]);
-                self.gl.uniform_1_f32(Some(&self.bg_u_shader), if config.bg_shader { 1.0 } else { 0.0 });
-                self.gl.uniform_1_f32(Some(&self.bg_u_has_tex), if self.bg_texture.is_some() { 1.0 } else { 0.0 });
-                self.gl.uniform_1_f32(Some(&self.bg_u_tex_opacity), config.bg_image_opacity);
-                self.gl.uniform_1_i32(Some(&self.bg_u_tex), 0);
+                if let Some(loc) = &self.bg_u_accent {
+                    self.gl.uniform_3_f32(Some(loc), acc[0], acc[1], acc[2]);
+                }
+                if let Some(loc) = &self.bg_u_shader {
+                    self.gl.uniform_1_f32(Some(loc), if config.bg_shader { 1.0 } else { 0.0 });
+                }
+                if let Some(loc) = &self.bg_u_has_tex {
+                    self.gl.uniform_1_f32(Some(loc), if self.bg_texture.is_some() { 1.0 } else { 0.0 });
+                }
+                if let Some(loc) = &self.bg_u_tex_opacity {
+                    self.gl.uniform_1_f32(Some(loc), config.bg_image_opacity);
+                }
+                if let Some(loc) = &self.bg_u_tex {
+                    self.gl.uniform_1_i32(Some(loc), 0);
+                }
                 self.gl.active_texture(glow::TEXTURE0);
                 self.gl.bind_texture(glow::TEXTURE_2D, self.bg_texture);
                 self.gl.bind_vertex_array(Some(self.vao));

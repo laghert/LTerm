@@ -65,6 +65,8 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     pub window_width: i32,
     pub window_height: i32,
+    #[serde(skip)]
+    cached_theme: Option<Theme>,
 }
 
 impl Default for Config {
@@ -119,6 +121,7 @@ impl Default for Config {
             ],
             window_width: 1024,
             window_height: 680,
+            cached_theme: Some(Theme::crystal_dark()),
         }
     }
 }
@@ -133,29 +136,84 @@ impl Config {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            match toml::from_str::<Config>(&raw) {
+        match fs::read_to_string(&path) {
+            Ok(raw) => match toml::from_str::<Config>(&raw) {
                 Ok(mut cfg) => {
                     cfg.clamp();
+                    cfg.refresh_theme_cache();
                     return cfg;
                 }
                 Err(e) => {
-                    log::warn!("Failed to parse config at {:?}: {e}", path);
+                    log::error!(
+                        "Failed to parse config at {:?}: {e}. Using defaults in memory without overwriting user config.",
+                        path
+                    );
+                    let bak_path = path.with_extension("toml.bak");
+                    if let Err(bak_err) = fs::copy(&path, &bak_path) {
+                        log::warn!("Failed to create backup config at {:?}: {bak_err}", bak_path);
+                    } else {
+                        log::info!("Backed up broken config to {:?}", bak_path);
+                    }
+                    let mut cfg = Self::default();
+                    cfg.refresh_theme_cache();
+                    return cfg;
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut cfg = Self::default();
+                cfg.refresh_theme_cache();
+                let _ = cfg.save();
+                return cfg;
+            }
+            Err(e) => {
+                log::warn!("Failed to read config at {:?}: {e}", path);
+                let mut cfg = Self::default();
+                cfg.refresh_theme_cache();
+                return cfg;
             }
         }
-        let cfg = Self::default();
-        let _ = cfg.save();
-        cfg
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Config path has no parent directory: {:?}", path))?;
+        fs::create_dir_all(parent)?;
+
         let serialized = toml::to_string_pretty(self)?;
-        fs::write(path, serialized)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".config.toml.{}.{}.{}.tmp", std::process::id(), nanos, seq);
+        let tmp_path = parent.join(tmp_name);
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let write_res = file
+            .write_all(serialized.as_bytes())
+            .and_then(|_| file.sync_all());
+        drop(file);
+
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -223,7 +281,21 @@ impl Config {
         Vec::new()
     }
 
+    pub fn refresh_theme_cache(&mut self) {
+        self.cached_theme = Some(Theme::find_by_id(&self.theme_id));
+    }
+
+    pub fn set_theme_id(&mut self, theme_id: String) {
+        self.theme_id = theme_id;
+        self.refresh_theme_cache();
+    }
+
     pub fn active_theme(&self) -> Theme {
+        if let Some(theme) = &self.cached_theme {
+            if theme.id == self.theme_id {
+                return theme.clone();
+            }
+        }
         Theme::find_by_id(&self.theme_id)
     }
 
@@ -231,12 +303,17 @@ impl Config {
         if !self.custom_shell.trim().is_empty() {
             return self.custom_shell.trim().to_string();
         }
-        if std::path::Path::new("/usr/bin/zsh").exists() {
-            return "/usr/bin/zsh".to_string();
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            let trimmed = env_shell.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
         }
-        if std::path::Path::new("/bin/zsh").exists() {
-            return "/bin/zsh".to_string();
+        for candidate in ["/usr/bin/zsh", "/bin/zsh", "/usr/bin/bash", "/bin/bash", "/bin/sh"] {
+            if std::path::Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
         }
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
+        "/bin/sh".to_string()
     }
 }

@@ -219,11 +219,10 @@ impl TerminalSession {
         let stat_path = format!("/proc/{}/stat", self.child_pid);
         if let Ok(content) = std::fs::read_to_string(stat_path) {
             if let Some(rparen) = content.rfind(')') {
-                let rest = &content[rparen + 2..];
-                let fields: Vec<&str> = rest.split_whitespace().collect();
-                // field index 2 is pgrp, 5 is tpgid
-                if fields.len() > 5 {
-                    if let (Ok(pgrp), Ok(tpgid)) = (fields[2].parse::<i32>(), fields[5].parse::<i32>()) {
+                let mut iter = content[rparen + 2..].split_whitespace();
+                // field index 2 is pgrp, index 5 is tpgid
+                if let (Some(pgrp_s), Some(tpgid_s)) = (iter.nth(2), iter.nth(2)) {
+                    if let (Ok(pgrp), Ok(tpgid)) = (pgrp_s.parse::<i32>(), tpgid_s.parse::<i32>()) {
                         return tpgid > 0 && pgrp != tpgid;
                     }
                 }
