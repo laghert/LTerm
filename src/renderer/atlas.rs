@@ -1,8 +1,17 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
 };
 use glow::HasContext;
+
+thread_local! {
+    static SHARED_FONT_SYSTEM: RefCell<FontSystem> = RefCell::new(FontSystem::new());
+}
+
+fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+    SHARED_FONT_SYSTEM.with(|fs| f(&mut fs.borrow_mut()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
@@ -47,10 +56,10 @@ pub struct GlyphAtlas {
     cursor_x: i32,
     cursor_y: i32,
     row_height: i32,
-    font_system: FontSystem,
     swash_cache: SwashCache,
     cache: HashMap<GlyphKey, CachedGlyph>,
     seq_cache: HashMap<SequenceKey, Vec<(f32, CachedGlyph)>>,
+    atlas_full: bool,
     font_family: String,
     font_size_px: f32,
     line_height_mult: f32,
@@ -100,22 +109,23 @@ impl GlyphAtlas {
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&vec![0u8; (atlas_size * atlas_size * 4) as usize])),
+                glow::PixelUnpackData::Slice(None),
             );
             tex
         };
 
-        let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
         let font_size_px = (font_size_pt * (96.0 / 72.0) * scale_factor).max(6.0);
 
-        let metrics = Self::compute_metrics(
-            &mut font_system,
-            font_family,
-            font_size_px,
-            line_height_mult,
-            letter_spacing_px * scale_factor,
-        );
+        let metrics = with_font_system(|font_system| {
+            Self::compute_metrics(
+                font_system,
+                font_family,
+                font_size_px,
+                line_height_mult,
+                letter_spacing_px * scale_factor,
+            )
+        });
 
         Ok(Self {
             texture,
@@ -123,10 +133,10 @@ impl GlyphAtlas {
             cursor_x: 1,
             cursor_y: 1,
             row_height: 0,
-            font_system,
             swash_cache,
             cache: HashMap::new(),
             seq_cache: HashMap::new(),
+            atlas_full: false,
             font_family: font_family.to_string(),
             font_size_px,
             line_height_mult,
@@ -136,13 +146,13 @@ impl GlyphAtlas {
     }
 
     pub fn list_monospace_fonts() -> Vec<String> {
-        let fs = FontSystem::new();
-        let mut names: Vec<String> = fs
-            .db()
-            .faces()
-            .filter(|f| f.monospaced)
-            .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
-            .collect();
+        let mut names: Vec<String> = with_font_system(|fs| {
+            fs.db()
+                .faces()
+                .filter(|f| f.monospaced)
+                .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
+                .collect()
+        });
         names.sort();
         names.dedup();
         if names.is_empty() {
@@ -175,14 +185,22 @@ impl GlyphAtlas {
         self.font_size_px = new_px;
         self.line_height_mult = line_height_mult;
         self.letter_spacing_px = new_ls;
-        self.metrics = Self::compute_metrics(
-            &mut self.font_system,
-            font_family,
-            new_px,
-            line_height_mult,
-            new_ls,
-        );
+        self.metrics = with_font_system(|font_system| {
+            Self::compute_metrics(font_system, font_family, new_px, line_height_mult, new_ls)
+        });
         self.clear_atlas(gl);
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.atlas_full
+    }
+
+    pub fn reset_if_full(&mut self, gl: &glow::Context) -> bool {
+        if self.atlas_full {
+            self.clear_atlas(gl);
+            return true;
+        }
+        false
     }
 
     fn clear_atlas(&mut self, gl: &glow::Context) {
@@ -191,21 +209,20 @@ impl GlyphAtlas {
         self.cursor_x = 1;
         self.cursor_y = 1;
         self.row_height = 0;
+        self.atlas_full = false;
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            gl.tex_sub_image_2d(
+            // Re-allocate backing storage with NULL data instead of allocating a 16MB CPU zero buffer.
+            gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                0,
-                0,
+                glow::RGBA8 as i32,
                 self.atlas_size,
                 self.atlas_size,
+                0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&vec![
-                    0u8;
-                    (self.atlas_size * self.atlas_size * 4) as usize
-                ])),
+                glow::PixelUnpackData::Slice(None),
             );
         }
     }
@@ -306,96 +323,105 @@ impl GlyphAtlas {
         }
 
         let metrics = Metrics::new(self.font_size_px, self.metrics.height);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        let font_family = &self.font_family;
+        let swash_cache = &mut self.swash_cache;
+        let mut rasterized = None;
 
-        let family = Self::resolve_monospace_family(&self.font_system, &self.font_family);
+        with_font_system(|font_system| {
+            let mut buffer = Buffer::new(font_system, metrics);
+            let family = Self::resolve_monospace_family(font_system, font_family);
 
-        let mut attrs = Attrs::new().family(family);
-        if key.bold {
-            attrs = attrs.weight(Weight::BOLD);
-        }
-        if key.italic {
-            attrs = attrs.style(Style::Italic);
-        }
+            let mut attrs = Attrs::new().family(family);
+            if key.bold {
+                attrs = attrs.weight(Weight::BOLD);
+            }
+            if key.italic {
+                attrs = attrs.style(Style::Italic);
+            }
 
-        let mut utf8 = [0u8; 4];
-        let s = key.ch.encode_utf8(&mut utf8);
-        buffer.set_text(s, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
+            let mut utf8 = [0u8; 4];
+            let s = key.ch.encode_utf8(&mut utf8);
+            buffer.set_text(s, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(font_system, false);
 
-        let mut found = None;
-        for run in buffer.layout_runs() {
-            if let Some(glyph) = run.glyphs.first() {
-                let phys = glyph.physical((0.0, 0.0), 1.0);
-                if let Some(image) = self.swash_cache.get_image(&mut self.font_system, phys.cache_key) {
-                    let placement = image.placement;
-                    let w = placement.width as i32;
-                    let h = placement.height as i32;
-                    if w > 0 && h > 0 {
-                        let is_color = matches!(image.content, SwashContent::Color);
-                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                        match image.content {
-                            SwashContent::Mask => {
-                                for &a in &image.data {
-                                    rgba.extend_from_slice(&[255, 255, 255, a]);
+            for run in buffer.layout_runs() {
+                if let Some(glyph) = run.glyphs.first() {
+                    let phys = glyph.physical((0.0, 0.0), 1.0);
+                    if let Some(image) = swash_cache.get_image(font_system, phys.cache_key) {
+                        let placement = image.placement;
+                        let w = placement.width as i32;
+                        let h = placement.height as i32;
+                        if w > 0 && h > 0 {
+                            let is_color = matches!(image.content, SwashContent::Color);
+                            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                            match image.content {
+                                SwashContent::Mask => {
+                                    for &a in &image.data {
+                                        rgba.extend_from_slice(&[255, 255, 255, a]);
+                                    }
+                                }
+                                SwashContent::Color => {
+                                    rgba.extend_from_slice(&image.data);
+                                }
+                                SwashContent::SubpixelMask => {
+                                    for chunk in image.data.chunks_exact(3) {
+                                        let a = ((chunk[0] as u16 + chunk[1] as u16 + chunk[2] as u16) / 3) as u8;
+                                        rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], a]);
+                                    }
                                 }
                             }
-                            SwashContent::Color => {
-                                rgba.extend_from_slice(&image.data);
-                            }
-                            SwashContent::SubpixelMask => {
-                                for chunk in image.data.chunks_exact(3) {
-                                    let a = ((chunk[0] as u16 + chunk[1] as u16 + chunk[2] as u16) / 3) as u8;
-                                    rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], a]);
-                                }
-                            }
+                            rasterized = Some((w, h, placement.left as f32, placement.top as f32, is_color, rgba));
                         }
-
-                        if self.cursor_x + w + 1 >= self.atlas_size {
-                            self.cursor_x = 1;
-                            self.cursor_y += self.row_height + 1;
-                            self.row_height = 0;
-                        }
-                        if self.cursor_y + h + 1 >= self.atlas_size {
-                            self.clear_atlas(gl);
-                        }
-
-                        let ax = self.cursor_x;
-                        let ay = self.cursor_y;
-                        self.cursor_x += w + 1;
-                        self.row_height = self.row_height.max(h);
-
-                        unsafe {
-                            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-                            gl.tex_sub_image_2d(
-                                glow::TEXTURE_2D,
-                                0,
-                                ax,
-                                ay,
-                                w,
-                                h,
-                                glow::RGBA,
-                                glow::UNSIGNED_BYTE,
-                                glow::PixelUnpackData::Slice(Some(&rgba)),
-                            );
-                        }
-
-                        let inv = 1.0 / self.atlas_size as f32;
-                        found = Some(CachedGlyph {
-                            uv_x: ax as f32 * inv,
-                            uv_y: ay as f32 * inv,
-                            uv_w: w as f32 * inv,
-                            uv_h: h as f32 * inv,
-                            width: w as f32,
-                            height: h as f32,
-                            left: placement.left as f32,
-                            top: placement.top as f32,
-                            is_color,
-                        });
                     }
                 }
+                break;
             }
-            break;
+        });
+
+        let mut found = None;
+        if let Some((w, h, left, top, is_color, rgba)) = rasterized {
+            if self.cursor_x + w + 1 >= self.atlas_size {
+                self.cursor_x = 1;
+                self.cursor_y += self.row_height + 1;
+                self.row_height = 0;
+            }
+            if self.cursor_y + h + 1 >= self.atlas_size {
+                self.atlas_full = true;
+                return None;
+            }
+
+            let ax = self.cursor_x;
+            let ay = self.cursor_y;
+            self.cursor_x += w + 1;
+            self.row_height = self.row_height.max(h);
+
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&rgba)),
+                );
+            }
+
+            let inv = 1.0 / self.atlas_size as f32;
+            found = Some(CachedGlyph {
+                uv_x: ax as f32 * inv,
+                uv_y: ay as f32 * inv,
+                uv_w: w as f32 * inv,
+                uv_h: h as f32 * inv,
+                width: w as f32,
+                height: h as f32,
+                left,
+                top,
+                is_color,
+            });
         }
 
         let entry = found.unwrap_or(CachedGlyph {
@@ -430,96 +456,114 @@ impl GlyphAtlas {
         }
 
         let metrics = Metrics::new(self.font_size_px, self.metrics.height);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let family = Self::resolve_monospace_family(&self.font_system, &self.font_family);
+        let font_family = &self.font_family;
+        let swash_cache = &mut self.swash_cache;
+        let mut rasterized = Vec::new();
 
-        let mut attrs = Attrs::new().family(family);
-        if bold {
-            attrs = attrs.weight(Weight::BOLD);
-        }
-        if italic {
-            attrs = attrs.style(Style::Italic);
-        }
+        with_font_system(|font_system| {
+            let mut buffer = Buffer::new(font_system, metrics);
+            let family = Self::resolve_monospace_family(font_system, font_family);
 
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
+            let mut attrs = Attrs::new().family(family);
+            if bold {
+                attrs = attrs.weight(Weight::BOLD);
+            }
+            if italic {
+                attrs = attrs.style(Style::Italic);
+            }
 
-        let mut out = Vec::new();
-        for run in buffer.layout_runs() {
-            for glyph in run.glyphs.iter() {
-                let phys = glyph.physical((0.0, 0.0), 1.0);
-                if let Some(image) = self.swash_cache.get_image(&mut self.font_system, phys.cache_key) {
-                    let placement = image.placement;
-                    let w = placement.width as i32;
-                    let h = placement.height as i32;
-                    if w > 0 && h > 0 {
-                        let is_color = matches!(image.content, SwashContent::Color);
-                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                        match image.content {
-                            SwashContent::Mask => {
-                                for &a in &image.data {
-                                    rgba.extend_from_slice(&[255, 255, 255, a]);
+            buffer.set_text(text, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(font_system, false);
+
+            for run in buffer.layout_runs() {
+                for glyph in run.glyphs.iter() {
+                    let phys = glyph.physical((0.0, 0.0), 1.0);
+                    if let Some(image) = swash_cache.get_image(font_system, phys.cache_key) {
+                        let placement = image.placement;
+                        let w = placement.width as i32;
+                        let h = placement.height as i32;
+                        if w > 0 && h > 0 {
+                            let is_color = matches!(image.content, SwashContent::Color);
+                            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                            match image.content {
+                                SwashContent::Mask => {
+                                    for &a in &image.data {
+                                        rgba.extend_from_slice(&[255, 255, 255, a]);
+                                    }
+                                }
+                                SwashContent::Color => {
+                                    rgba.extend_from_slice(&image.data);
+                                }
+                                SwashContent::SubpixelMask => {
+                                    for chunk in image.data.chunks_exact(3) {
+                                        let a = ((chunk[0] as u16 + chunk[1] as u16 + chunk[2] as u16) / 3) as u8;
+                                        rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], a]);
+                                    }
                                 }
                             }
-                            SwashContent::Color => {
-                                rgba.extend_from_slice(&image.data);
-                            }
-                            SwashContent::SubpixelMask => {
-                                for chunk in image.data.chunks_exact(3) {
-                                    let a = ((chunk[0] as u16 + chunk[1] as u16 + chunk[2] as u16) / 3) as u8;
-                                    rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], a]);
-                                }
-                            }
-                        }
-
-                        if self.cursor_x + w + 1 >= self.atlas_size {
-                            self.cursor_x = 1;
-                            self.cursor_y += self.row_height + 1;
-                            self.row_height = 0;
-                        }
-                        if self.cursor_y + h + 1 >= self.atlas_size {
-                            self.clear_atlas(gl);
-                        }
-
-                        let ax = self.cursor_x;
-                        let ay = self.cursor_y;
-                        self.cursor_x += w + 1;
-                        self.row_height = self.row_height.max(h);
-
-                        unsafe {
-                            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-                            gl.tex_sub_image_2d(
-                                glow::TEXTURE_2D,
-                                0,
-                                ax,
-                                ay,
+                            rasterized.push((
+                                glyph.x,
                                 w,
                                 h,
-                                glow::RGBA,
-                                glow::UNSIGNED_BYTE,
-                                glow::PixelUnpackData::Slice(Some(&rgba)),
-                            );
-                        }
-
-                        let inv = 1.0 / self.atlas_size as f32;
-                        out.push((
-                            glyph.x,
-                            CachedGlyph {
-                                uv_x: ax as f32 * inv,
-                                uv_y: ay as f32 * inv,
-                                uv_w: w as f32 * inv,
-                                uv_h: h as f32 * inv,
-                                width: w as f32,
-                                height: h as f32,
-                                left: placement.left as f32,
-                                top: placement.top as f32,
+                                placement.left as f32,
+                                placement.top as f32,
                                 is_color,
-                            },
-                        ));
+                                rgba,
+                            ));
+                        }
                     }
                 }
+                break;
             }
-            break;
+        });
+
+        let mut out = Vec::with_capacity(rasterized.len());
+        for (gx, w, h, left, top, is_color, rgba) in rasterized {
+            if self.cursor_x + w + 1 >= self.atlas_size {
+                self.cursor_x = 1;
+                self.cursor_y += self.row_height + 1;
+                self.row_height = 0;
+            }
+            if self.cursor_y + h + 1 >= self.atlas_size {
+                self.atlas_full = true;
+                return Vec::new();
+            }
+
+            let ax = self.cursor_x;
+            let ay = self.cursor_y;
+            self.cursor_x += w + 1;
+            self.row_height = self.row_height.max(h);
+
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&rgba)),
+                );
+            }
+
+            let inv = 1.0 / self.atlas_size as f32;
+            out.push((
+                gx,
+                CachedGlyph {
+                    uv_x: ax as f32 * inv,
+                    uv_y: ay as f32 * inv,
+                    uv_w: w as f32 * inv,
+                    uv_h: h as f32 * inv,
+                    width: w as f32,
+                    height: h as f32,
+                    left,
+                    top,
+                    is_color,
+                },
+            ));
         }
 
         self.seq_cache.insert(key, out.clone());

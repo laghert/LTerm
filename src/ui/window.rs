@@ -134,12 +134,19 @@ impl LTermWindow {
             .tooltip_text("Next Match")
             .build();
 
+        let search_count_label = gtk4::Label::builder()
+            .label("")
+            .css_classes(["dim-label", "caption", "numeric"])
+            .margin_start(4)
+            .margin_end(4)
+            .build();
         let search_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         search_box.set_margin_start(12);
         search_box.set_margin_end(12);
         search_box.set_margin_top(4);
         search_box.set_margin_bottom(4);
         search_box.append(&search_entry);
+        search_box.append(&search_count_label);
         search_box.append(&prev_btn);
         search_box.append(&next_btn);
 
@@ -185,7 +192,7 @@ impl LTermWindow {
         win.apply_theme_and_config();
         win.setup_actions(app);
         win.setup_tab_signals();
-        win.setup_search_signals(&prev_btn, &next_btn);
+        win.setup_search_signals(&prev_btn, &next_btn, &search_count_label);
         win.setup_shortcuts();
 
         // Restore session or spawn initial tab
@@ -304,8 +311,9 @@ impl LTermWindow {
         pane_id: u32,
         working_dir: Option<PathBuf>,
         command: Option<Vec<String>>,
+        local_theme_id: Option<String>,
     ) -> anyhow::Result<TerminalView> {
-        let view = TerminalView::new(self.config.clone(), working_dir, command)?;
+        let view = TerminalView::new_with_theme(self.config.clone(), working_dir, command, local_theme_id)?;
         view.container.set_widget_name(&format!("pane-{pane_id}"));
 
         // Focus tracking -> updates active_pane_id
@@ -366,11 +374,20 @@ impl LTermWindow {
     }
 
     pub fn add_tab(self: &Rc<Self>, working_dir: Option<PathBuf>, command: Option<Vec<String>>) {
+        self.add_tab_with_theme(working_dir, command, None);
+    }
+
+    pub fn add_tab_with_theme(
+        self: &Rc<Self>,
+        working_dir: Option<PathBuf>,
+        command: Option<Vec<String>>,
+        local_theme_id: Option<String>,
+    ) {
         let cwd = working_dir.or_else(|| self.active_terminal_cwd());
         let tab_id = self.alloc_id();
         let pane_id = self.alloc_id();
 
-        let view = match self.create_pane_view(tab_id, pane_id, cwd, command) {
+        let view = match self.create_pane_view(tab_id, pane_id, cwd, command, local_theme_id) {
             Ok(v) => v,
             Err(e) => {
                 log::error!("Failed to spawn terminal: {e}");
@@ -407,7 +424,7 @@ impl LTermWindow {
         };
         let cwd = active_view.session.current_working_dir();
         let new_pane_id = self.alloc_id();
-        let new_view = match self.create_pane_view(tab_id, new_pane_id, cwd, None) {
+        let new_view = match self.create_pane_view(tab_id, new_pane_id, cwd, None, None) {
             Ok(v) => v,
             Err(e) => {
                 log::error!("Failed to split pane: {e}");
@@ -540,6 +557,75 @@ impl LTermWindow {
         }
     }
 
+    pub fn focus_pane_direction(&self, dx: f32, dy: f32) {
+        let Some(page) = self.tab_view.selected_page() else {
+            return;
+        };
+        let Some(tab_id) = page
+            .child()
+            .widget_name()
+            .strip_prefix("tab-")
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return;
+        };
+
+        let target = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(tab) = tabs.get_mut(&tab_id) else {
+                return;
+            };
+            if tab.panes.len() <= 1 {
+                return;
+            }
+            let Some(active_view) = tab.panes.get(&tab.active_pane_id) else {
+                return;
+            };
+            let Some(active_bounds) = active_view.container.compute_bounds(&tab.root) else {
+                return;
+            };
+            let ax = active_bounds.x() + active_bounds.width() * 0.5;
+            let ay = active_bounds.y() + active_bounds.height() * 0.5;
+
+            let mut best: Option<(u32, f32)> = None;
+            for (&id, view) in &tab.panes {
+                if id == tab.active_pane_id {
+                    continue;
+                }
+                let Some(b) = view.container.compute_bounds(&tab.root) else {
+                    continue;
+                };
+                let cx = b.x() + b.width() * 0.5;
+                let cy = b.y() + b.height() * 0.5;
+                let vx = cx - ax;
+                let vy = cy - ay;
+
+                // Projection along requested direction must be strictly positive
+                let primary = vx * dx + vy * dy;
+                if primary <= 1.0 {
+                    continue;
+                }
+                // Secondary axis distance penalized to favor aligned panes
+                let secondary = (vx * dy - vy * dx).abs();
+                let score = primary + secondary * 2.5;
+                if best.is_none_or(|(_, best_score)| score < best_score) {
+                    best = Some((id, score));
+                }
+            }
+
+            if let Some((next_id, _)) = best {
+                tab.active_pane_id = next_id;
+                tab.panes.get(&next_id).cloned()
+            } else {
+                None
+            }
+        };
+
+        if let Some(v) = target {
+            v.focus();
+        }
+    }
+
     pub fn cycle_pane(&self, forward: bool) {
         let Some(page) = self.tab_view.selected_page() else {
             return;
@@ -637,22 +723,64 @@ impl LTermWindow {
                 .lterm-window tabbar {{
                     background-color: rgba({}, {}, {}, {:.3});
                     color: {};
+                    box-shadow: none;
+                    border-bottom: 1px solid alpha(currentColor, 0.08);
                 }}
+                .lterm-window headerbar button {{
+                    border-radius: 9999px;
+                    min-height: 28px;
+                    min-width: 28px;
+                }}
+                .lterm-window tabbar tab {{
+                    border-radius: 10px;
+                    margin: 4px 2px;
+                    color: alpha(currentColor, 0.68);
+                    background: transparent;
+                }}
+                .lterm-window tabbar tab:hover {{
+                    background-color: alpha(currentColor, 0.08);
+                    color: alpha(currentColor, 0.95);
+                }}
+                .lterm-window tabbar tab:selected,
                 .lterm-window tabbar tab:checked {{
-                    box-shadow: inset 0 -2px 0 {};
+                    background-color: alpha(currentColor, 0.12);
+                    color: currentColor;
+                    box-shadow: inset 0 1px 0 alpha(currentColor, 0.14), inset 0 -2px 0 {};
                 }}
                 .lterm-window paned > separator {{
-                    background-color: rgba({}, {}, {}, 0.45);
-                    min-width: 2px;
-                    min-height: 2px;
+                    background-color: alpha(currentColor, 0.12);
+                    min-width: 1px;
+                    min-height: 1px;
+                }}
+                .lterm-window searchbar > revealer > box {{
+                    background-color: @view_bg_color;
+                    color: @window_fg_color;
+                    border-bottom: 1px solid alpha(currentColor, 0.10);
+                    padding: 4px 10px;
+                }}
+                .lterm-window scrollbar.lterm-scrollbar trough {{
+                    background: transparent;
+                    border: none;
+                    min-width: 8px;
+                }}
+                .lterm-window scrollbar.lterm-scrollbar slider {{
+                    min-width: 5px;
+                    min-height: 28px;
+                    border-radius: 999px;
+                    background-color: alpha({}, 0.22);
+                }}
+                .lterm-window scrollbar.lterm-scrollbar slider:hover {{
+                    min-width: 7px;
+                    background-color: alpha({}, 0.40);
                 }}
                 ",
                 bg.r, bg.g, bg.b, opacity,
                 fg.to_css_hex(),
-                bg.r, bg.g, bg.b, (opacity + 0.04).min(1.0),
+                bg.r, bg.g, bg.b, (opacity + 0.03).min(1.0),
                 fg.to_css_hex(),
                 accent.to_css_hex(),
-                accent.r, accent.g, accent.b,
+                fg.to_css_hex(),
+                fg.to_css_hex(),
             )
         } else {
             format!(
@@ -704,11 +832,12 @@ impl LTermWindow {
                         }
                         Some(parts)
                     };
-                    if !prof.theme_id.trim().is_empty() {
-                        win.config.borrow_mut().theme_id = prof.theme_id;
-                        win.apply_theme_and_config();
-                    }
-                    win.add_tab(cwd, cmd);
+                    let local_theme = if prof.theme_id.trim().is_empty() {
+                        None
+                    } else {
+                        Some(prof.theme_id.trim().to_string())
+                    };
+                    win.add_tab_with_theme(cwd, cmd, local_theme);
                 }
             }
         });
@@ -788,7 +917,7 @@ impl LTermWindow {
         let set_theme = gio::SimpleAction::new("set-theme", Some(glib::VariantTy::STRING));
         set_theme.connect_activate(move |_, param| {
             if let (Some(win), Some(id)) = (w.upgrade(), param.and_then(|v| v.str())) {
-                win.config.borrow_mut().theme_id = id.to_string();
+                win.config.borrow_mut().set_theme_id(id.to_string());
                 let _ = win.config.borrow().save();
                 win.apply_theme_and_config();
             }
@@ -1005,41 +1134,85 @@ impl LTermWindow {
         self: &Rc<Self>,
         prev_btn: &gtk4::Button,
         next_btn: &gtk4::Button,
+        count_label: &gtk4::Label,
     ) {
+        let update_label = |label: &gtk4::Label, query: &str, res: Option<(usize, usize)>| {
+            if query.is_empty() {
+                label.set_label("");
+            } else if let Some((idx, total)) = res {
+                label.set_label(&format!("{idx} / {total}"));
+            } else {
+                label.set_label("0 / 0");
+            }
+        };
+
         let w = Rc::downgrade(self);
+        let label_c = count_label.clone();
         self.search_entry.connect_search_changed(move |entry| {
             if let Some(win) = w.upgrade() {
+                let q = entry.text();
                 if let Some(term) = win.active_terminal() {
-                    term.search_and_highlight(&entry.text(), true);
+                    let res = term.search_and_highlight(&q, true, false);
+                    update_label(&label_c, &q, res);
                 }
             }
         });
 
         let w = Rc::downgrade(self);
         let entry_c = self.search_entry.clone();
+        let label_c = count_label.clone();
         next_btn.connect_clicked(move |_| {
             if let Some(win) = w.upgrade() {
+                let q = entry_c.text();
                 if let Some(term) = win.active_terminal() {
-                    term.search_and_highlight(&entry_c.text(), true);
+                    let res = term.search_and_highlight(&q, true, true);
+                    update_label(&label_c, &q, res);
                 }
             }
         });
 
         let w = Rc::downgrade(self);
         let entry_c = self.search_entry.clone();
+        let label_c = count_label.clone();
         prev_btn.connect_clicked(move |_| {
             if let Some(win) = w.upgrade() {
+                let q = entry_c.text();
                 if let Some(term) = win.active_terminal() {
-                    term.search_and_highlight(&entry_c.text(), false);
+                    let res = term.search_and_highlight(&q, false, true);
+                    update_label(&label_c, &q, res);
                 }
             }
         });
 
+        // Handle Enter (next match) and Shift+Enter (previous match) in search entry
+        let search_key = gtk4::EventControllerKey::new();
         let w = Rc::downgrade(self);
+        let entry_c = self.search_entry.clone();
+        let label_c = count_label.clone();
+        search_key.connect_key_pressed(move |_, keyval, _, state| {
+            if matches!(keyval, gdk::Key::Return | gdk::Key::KP_Enter) {
+                let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+                if let Some(win) = w.upgrade() {
+                    let q = entry_c.text();
+                    if let Some(term) = win.active_terminal() {
+                        let res = term.search_and_highlight(&q, !shift, true);
+                        update_label(&label_c, &q, res);
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.search_entry.add_controller(search_key);
+
+        let w = Rc::downgrade(self);
+        let label_c = count_label.clone();
         self.search_bar.connect_search_mode_enabled_notify(move |bar| {
             if !bar.is_search_mode() {
+                label_c.set_label("");
                 if let Some(win) = w.upgrade() {
                     if let Some(term) = win.active_terminal() {
+                        term.clear_search();
                         term.focus();
                     }
                 }
@@ -1156,12 +1329,20 @@ impl LTermWindow {
 
             if alt_down && !ctrl_down {
                 match keyval {
-                    gdk::Key::Left | gdk::Key::Up => {
-                        win.cycle_pane(false);
+                    gdk::Key::Left => {
+                        win.focus_pane_direction(-1.0, 0.0);
                         return glib::Propagation::Stop;
                     }
-                    gdk::Key::Right | gdk::Key::Down => {
-                        win.cycle_pane(true);
+                    gdk::Key::Right => {
+                        win.focus_pane_direction(1.0, 0.0);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Up => {
+                        win.focus_pane_direction(0.0, -1.0);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Down => {
+                        win.focus_pane_direction(0.0, 1.0);
                         return glib::Propagation::Stop;
                     }
                     _ => {}
