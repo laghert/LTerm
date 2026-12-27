@@ -5,6 +5,17 @@ use std::path::{Path, PathBuf};
 
 const BASH: &str = r#"[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
 [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+if [ -n "$LTERM_CLAUDE_SETTINGS" ] && ! alias claude >/dev/null 2>&1 && ! declare -F claude >/dev/null; then
+    claude() {
+        case "$1" in
+            agents|auth|config|doctor|install|mcp|plugin|setup-token|update) command claude "$@" ;;
+            *) case " $* " in
+                   *" --settings"*) command claude "$@" ;;
+                   *) command claude --settings "$LTERM_CLAUDE_SETTINGS" "$@" ;;
+               esac ;;
+        esac
+    }
+fi
 __lterm_first=1
 __lterm_precmd() {
     if [ -z "$__lterm_first" ]; then
@@ -24,6 +35,17 @@ const ZSHENV: &str = r#"[ -f "${LTERM_ZDOTDIR:-$HOME}/.zshenv" ] && . "${LTERM_Z
 
 const ZSHRC: &str = r#"ZDOTDIR="${LTERM_ZDOTDIR:-$HOME}"
 [ -f "$ZDOTDIR/.zshrc" ] && . "$ZDOTDIR/.zshrc"
+if [ -n "$LTERM_CLAUDE_SETTINGS" ] && (( ! $+aliases[claude] && ! $+functions[claude] )); then
+    claude() {
+        case "$1" in
+            agents|auth|config|doctor|install|mcp|plugin|setup-token|update) command claude "$@" ;;
+            *) case " $* " in
+                   *" --settings"*) command claude "$@" ;;
+                   *) command claude --settings "$LTERM_CLAUDE_SETTINGS" "$@" ;;
+               esac ;;
+        esac
+    }
+fi
 typeset -g __lterm_ran=
 __lterm_preexec() { __lterm_ran=1; printf '\033]133;C\007' }
 __lterm_precmd() {
@@ -39,7 +61,21 @@ add-zsh-hook preexec __lterm_preexec
 add-zsh-hook precmd __lterm_precmd
 "#;
 
-const FISH: &str = r#"function fish_prompt; printf '\e]133;A\a'; end
+const FISH: &str = r#"if set -q LTERM_CLAUDE_SETTINGS; and not functions -q claude
+    function claude
+        switch "$argv[1]"
+            case agents auth config doctor install mcp plugin setup-token update
+                command claude $argv
+            case '*'
+                if string match -q -- '--settings*' $argv
+                    command claude $argv
+                else
+                    command claude --settings "$LTERM_CLAUDE_SETTINGS" $argv
+                end
+        end
+    end
+end
+function fish_prompt; printf '\e]133;A\a'; end
 function fish_right_prompt; end
 function fish_greeting; end
 function __lterm_preexec --on-event fish_preexec; printf '\e]133;C\a'; end

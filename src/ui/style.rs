@@ -42,6 +42,8 @@ window.lterm.maximized, window.lterm.fullscreen {{ border-radius: 0; }}
 .lt-dot.lt-error {{ color: {red}; }}
 .lt-dot.lt-done {{ color: {green}; }}
 
+.lt-askcard {{ border: 1px solid alpha({yellow}, 0.55); background: alpha({yellow}, 0.08); border-radius: 10px; padding: 9px 10px; margin-bottom: 4px; }}
+.lt-asktext {{ font-family: "{font}", monospace; font-size: 11px; }}
 .lt-header {{ min-height: 30px; padding: 6px 12px; border-bottom: 1px solid alpha(@lt_fg, 0.08); }}
 .lt-icon {{ min-width: 26px; min-height: 26px; padding: 0 3px; border: none; background: none; box-shadow: none; color: alpha(@lt_fg, 0.6); border-radius: 8px; }}
 .lt-icon:hover {{ background: alpha(@lt_fg, 0.1); color: @lt_fg; }}

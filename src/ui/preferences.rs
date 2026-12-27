@@ -84,10 +84,11 @@ pub fn show(sheets: &Sheets, config: Rc<RefCell<Config>>, apply: Apply) {
     });
     c.append(&row("Powłoka (dla nowych kart)", &shell));
 
-    let toggles: [(&str, bool, fn(&mut Config, bool)); 4] = [
+    let toggles: [(&str, bool, fn(&mut Config, bool)); 5] = [
         ("Przywracaj karty po starcie", now.restore_session, |c, v| c.restore_session = v),
         ("Pytaj przed zamknięciem działającej karty", now.confirm_close_running, |c, v| c.confirm_close_running = v),
         ("Powiadom o zakończeniu długiego polecenia", now.notify_command_done, |c, v| c.notify_command_done = v),
+        ("Przyciski zgody dla Claude Code (nowe karty)", now.claude_buttons, |c, v| c.claude_buttons = v),
         ("Migający kursor", now.cursor_blink, |c, v| c.cursor_blink = v),
     ];
     for (title, value, set) in toggles {

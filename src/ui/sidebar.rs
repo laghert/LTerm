@@ -5,6 +5,8 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{gdk, pango};
 
+use crate::ask::Answer;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     None,
@@ -22,11 +24,53 @@ pub struct Item {
     pub agent: bool,
     pub status: Status,
     pub selected: bool,
+    /// Czekająca prośba o zgodę: treść i czy wolno ją zatwierdzić stąd.
+    pub ask: Option<(u32, String, bool)>,
 }
 
 pub struct Callbacks {
     pub select: Box<dyn Fn(u32)>,
     pub close: Box<dyn Fn(u32)>,
+    pub answer: Box<dyn Fn(u32, String, Answer)>,
+}
+
+/// Karta prośby o zgodę pod kartą agenta.
+fn ask_card(tab: u32, pane: u32, text: &str, complete: bool, cb: &Rc<Callbacks>) -> gtk4::Box {
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    card.add_css_class("lt-askcard");
+    card.append(&gtk4::Label::builder().label("Claude chce użyć:").xalign(0.0).css_classes(["lt-dim"]).build());
+    card.append(
+        &gtk4::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .max_width_chars(24)
+            .css_classes(["lt-asktext"])
+            .build(),
+    );
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let button = |label: &str, class: &str| {
+        let b = gtk4::Button::builder().label(label).focus_on_click(false).css_classes(["lt-button"]).build();
+        if !class.is_empty() {
+            b.add_css_class(class);
+        }
+        buttons.append(&b);
+        b
+    };
+    let mut answers = Vec::new();
+    if complete {
+        answers.push((button("Zezwól", "lt-primary"), Answer::Allow));
+    }
+    answers.push((button("Odrzuć", ""), Answer::Deny));
+    for (b, answer) in answers {
+        let (c, text) = (cb.clone(), text.to_string());
+        b.connect_clicked(move |_| (c.answer)(pane, text.clone(), answer));
+    }
+    let c = cb.clone();
+    button("Zobacz", "").connect_clicked(move |_| (c.select)(tab));
+    card.append(&buttons);
+    card
 }
 
 fn row(item: &Item, cb: &Rc<Callbacks>) -> gtk4::Button {
@@ -108,6 +152,9 @@ pub fn fill(list: &gtk4::Box, items: &[Item], cb: &Rc<Callbacks>) {
         list.append(&gtk4::Label::builder().label(heading).xalign(0.0).css_classes(["lt-heading"]).build());
         for item in group {
             list.append(&row(item, cb));
+            if let Some((pane, text, complete)) = &item.ask {
+                list.append(&ask_card(item.id, *pane, text, *complete, cb));
+            }
         }
     }
 }

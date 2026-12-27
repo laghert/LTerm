@@ -26,6 +26,8 @@ struct SearchState {
 
 #[derive(Clone)]
 pub struct TerminalView {
+    /// Numer okienka, unikalny w całym procesie.
+    pub id: u32,
     pub container: gtk4::Box,
     pub gl_area: gtk4::GLArea,
     pub session: Rc<TerminalSession>,
@@ -79,6 +81,8 @@ impl TerminalView {
         } else {
             cfg.active_theme()
         };
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let shell = cfg.resolved_shell();
         let session = Rc::new(TerminalSession::spawn(
             80,
@@ -89,6 +93,7 @@ impl TerminalView {
             &shell,
             working_dir,
             command.as_deref(),
+            crate::ask::env(id, cfg.claude_buttons),
         )?);
 
         let gl_area = gtk4::GLArea::builder()
@@ -154,6 +159,7 @@ impl TerminalView {
         }
 
         let view = Self {
+            id,
             container,
             gl_area,
             session,

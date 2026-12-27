@@ -9,6 +9,7 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
 
 use crate::agents;
+use crate::ask::{self, Answer};
 use crate::config::Config;
 use crate::input::{self, History};
 use crate::themes::Theme;
@@ -524,6 +525,8 @@ impl LTermWindow {
     /// Odświeża pasek boczny i nagłówek.
     fn refresh(self: &Rc<Self>) {
         let selected = self.selected.get();
+        let asks = ask::pending();
+        let side_visible = self.sidebar.is_visible();
         let items: Vec<sidebar::Item> = {
             let mut tabs = self.tabs.borrow_mut();
             tabs.iter_mut()
@@ -537,7 +540,18 @@ impl LTermWindow {
                     t.agent = agent;
                     let (summary, failed) = pane.summary();
                     let quiet = Instant::now().duration_since(pane.view.last_output.get()) > Duration::from_secs(3);
+                    let mut request = None;
+                    for (_, p) in &t.panes {
+                        let Some((id, text, complete)) = asks.iter().find(|a| a.0 == p.view.id) else { continue };
+                        // Kartę widać, więc pytanie ma się pokazać w samym Claude Code.
+                        if t.id == selected || !side_visible {
+                            ask::answer(*id, None, Answer::Skip);
+                        } else {
+                            request = Some((*id, text.clone(), *complete));
+                        }
+                    }
                     let status = match agent {
+                        _ if request.is_some() => Status::Waiting,
                         Some(_) if pane.view.attention.get() || quiet => Status::Waiting,
                         Some(_) => Status::Working,
                         None if t.done => Status::Done,
@@ -559,6 +573,7 @@ impl LTermWindow {
                         agent: agent.is_some(),
                         status,
                         selected: t.id == selected,
+                        ask: request,
                     })
                 })
                 .collect()
@@ -572,7 +587,12 @@ impl LTermWindow {
         if *self.shown.borrow() == items {
             return;
         }
-        let (w1, w2) = (Rc::downgrade(self), Rc::downgrade(self));
+        let new_ask = items.iter().any(|i| i.ask.is_some() && !self.shown.borrow().iter().any(|o| o.ask == i.ask));
+        if new_ask && !self.window.is_active() {
+            let n = gio::Notification::new("Claude czeka na zgodę");
+            self.app.send_notification(Some("lterm-ask"), &n);
+        }
+        let (w1, w2, w3) = (Rc::downgrade(self), Rc::downgrade(self), Rc::downgrade(self));
         let cb = Rc::new(sidebar::Callbacks {
             // Po powrocie z obsługi kliknięcia: lista zaraz się przebuduje.
             select: Box::new(move |id| {
@@ -588,6 +608,15 @@ impl LTermWindow {
                 glib::idle_add_local_once(move || {
                     if let Some(w) = w.upgrade() {
                         w.request_close(id);
+                    }
+                });
+            }),
+            answer: Box::new(move |pane, text, answer| {
+                let w = w3.clone();
+                glib::idle_add_local_once(move || {
+                    ask::answer(pane, Some(&text), answer);
+                    if let Some(w) = w.upgrade() {
+                        w.refresh();
                     }
                 });
             }),

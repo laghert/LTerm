@@ -9,6 +9,7 @@
 | `src/terminal/capture.rs` | Wyjście polecenia → tekst z kolorami (Pango) |
 | `src/renderer/` | Renderer OpenGL z atlasem glifów |
 | `src/agents.rs` | Rozpoznawanie agentów po procesie na pierwszym planie |
+| `src/ask.rs` | Przyciski zgody dla Claude Code (hook i gniazdo) |
 | `src/input.rs` | Historia, podpowiedzi, uzupełnianie ścieżek |
 | `src/ui/window.rs` | Okno, karty, podziały, akcje i skróty |
 | `src/ui/sidebar.rs` | Pionowa lista kart |
@@ -20,6 +21,10 @@
 ## Bloki
 
 Powłoka wysyła `OSC 133;A` (prompt), `;C` (start) i `;D;kod` (koniec). `tee.rs` czyta te znaczniki z tego samego strumienia, który dostaje emulator. Po `;D` wyjście jest renderowane osobnym, niewidocznym emulatorem i trafia do bloku, a żywy terminal jest czyszczony. Polecenie, które kończy się w mniej niż 150 ms, nie przełącza widoku.
+
+## Zgody Claude Code
+
+Funkcja `claude` w powłoce dodaje `--settings` z hookiem `PermissionRequest`, który uruchamia `lterm --claude-hook`. Hook wysyła prośbę gniazdem w `$XDG_RUNTIME_DIR/lterm` i czeka. Przyciski są tylko dla kart, których nie widać; po wejściu w kartę LTerm odpowiada ciszą i pytanie przejmuje Claude Code. „Zezwól” pojawia się tylko, gdy całe polecenie mieści się w karcie. Wyłącznik jest w ustawieniach.
 
 ## Ograniczenia
 

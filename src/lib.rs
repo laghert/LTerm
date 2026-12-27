@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod ask;
 pub mod config;
 pub mod input;
 pub mod renderer;
@@ -18,6 +19,12 @@ use crate::ui::window::{LTermWindow, LaunchOptions};
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
+    // Wywołanie z hooka Claude Code: bez GTK.
+    if std::env::args().nth(1).as_deref() == Some("--claude-hook") {
+        ask::run_hook();
+        return;
+    }
+
     let (opts, theme_override) = parse_cli_args();
 
     let mut cfg = Config::load();
@@ -32,6 +39,8 @@ pub fn run() {
         .build();
 
     let opts_rc = Rc::new(RefCell::new(Some(opts)));
+    app.connect_startup(|_| ask::start());
+    app.connect_shutdown(|_| ask::stop());
     app.connect_activate(move |app| {
         let launch = opts_rc.borrow_mut().take().unwrap_or(LaunchOptions {
             working_dir: None,

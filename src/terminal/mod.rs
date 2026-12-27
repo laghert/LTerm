@@ -93,6 +93,7 @@ impl TerminalSession {
         shell: &str,
         working_dir: Option<PathBuf>,
         command: Option<&[String]>,
+        extra_env: Vec<(String, String)>,
     ) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::unbounded();
         let proxy = EventProxy { tx };
@@ -110,7 +111,7 @@ impl TerminalSession {
         let term = Term::new(term_config, &dims, proxy.clone());
         let term = Arc::new(FairMutex::new(term));
 
-        let mut env = HashMap::new();
+        let mut env: HashMap<String, String> = extra_env.into_iter().collect();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "LTerm".to_string());
