@@ -80,10 +80,13 @@ pub fn render(output: &[u8], columns: usize, theme: &Theme) -> Rendered {
         let (mut markup, mut plain) = (String::new(), String::new());
         let mut open: Option<String> = None;
         let mut wrapped = false;
-        let last = (0..grid.columns())
-            .rev()
-            .find(|&c| !matches!(row[Column(c)].c, ' ' | '\0'))
-            .map_or(0, |c| c + 1);
+        // W zawiniętym wierszu spacje na końcu należą do tekstu.
+        let soft = row[Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE);
+        let last = if soft {
+            grid.columns()
+        } else {
+            (0..grid.columns()).rev().find(|&c| !matches!(row[Column(c)].c, ' ' | '\0')).map_or(0, |c| c + 1)
+        };
         for col in 0..grid.columns() {
             let cell = &row[Column(col)];
             wrapped |= cell.flags.contains(Flags::WRAPLINE);
@@ -152,6 +155,12 @@ mod tests {
         let r = render(b"a <b> \x1b[31mred\x1b[0m\r\n10%\r100%\r\n", 80, &Theme::crystal_dark());
         assert_eq!(r.plain, "a <b> red\n100%");
         assert!(r.markup.starts_with("a &lt;b&gt; <span foreground="), "{}", r.markup);
+    }
+
+    #[test]
+    fn space_at_the_wrap_point_survives() {
+        let text = format!("{} 1 from", "x".repeat(19));
+        assert_eq!(render(text.as_bytes(), 20, &Theme::crystal_dark()).plain, text);
     }
 
     #[test]
