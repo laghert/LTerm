@@ -1,4 +1,6 @@
+pub mod agents;
 pub mod config;
+pub mod input;
 pub mod renderer;
 pub mod terminal;
 pub mod themes;
@@ -8,8 +10,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use adw::prelude::*;
-use libadwaita as adw;
+use gtk4::prelude::*;
 
 use crate::config::Config;
 use crate::ui::window::{LTermWindow, LaunchOptions};
@@ -25,7 +26,7 @@ pub fn run() {
     }
     let config = Rc::new(RefCell::new(cfg));
 
-    let app = adw::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("dev.lterm.LTerm")
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -58,7 +59,7 @@ fn parse_cli_args() -> (LaunchOptions, Option<String>) {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "LTerm (crystal-term) {} - GPU-accelerated Libadwaita Terminal\n\n\
+                    "LTerm (crystal-term) {} - terminal z blokami poleceń (Calcite)\n\n\
                      USAGE:\n  lterm [OPTIONS] [-- COMMAND...]\n  crystal-term [OPTIONS] [-- COMMAND...]\n\n\
                      OPTIONS:\n  -d, --working-directory <DIR>   Start in specified directory\n  \
                      -e, --command <CMD...>          Execute command in terminal\n  \

@@ -1,3 +1,8 @@
+pub mod capture;
+pub mod osc;
+mod shell;
+mod tee;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,6 +28,7 @@ pub enum TerminalEvent {
     Bell,
     ClipboardStore(String),
     Exit,
+    Shell(osc::ShellEvent),
 }
 
 #[derive(Clone)]
@@ -69,10 +75,12 @@ impl Dimensions for TermDimensions {
 
 pub struct TerminalSession {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
+    /// Powłoka zgłasza granice poleceń, więc karta może pokazywać bloki.
+    pub integrated: bool,
     notifier: Notifier,
     child_pid: u32,
     rx: RefCell<Option<UnboundedReceiver<TerminalEvent>>>,
-    _io_thread: Option<std::thread::JoinHandle<(EventLoop<tty::Pty, EventProxy>, alacritty_terminal::event_loop::State)>>,
+    _io_thread: Option<std::thread::JoinHandle<(EventLoop<tee::TeePty, EventProxy>, alacritty_terminal::event_loop::State)>>,
 }
 
 impl TerminalSession {
@@ -108,14 +116,13 @@ impl TerminalSession {
         env.insert("TERM_PROGRAM".to_string(), "LTerm".to_string());
         env.insert("TERM_PROGRAM_VERSION".to_string(), env!("CARGO_PKG_VERSION").to_string());
 
-        let shell_cfg = if let Some(cmd) = command {
-            if let Some((prog, args)) = cmd.split_first() {
-                Shell::new(prog.clone(), args.to_vec())
-            } else {
-                Shell::new(shell.to_string(), Vec::new())
+        let custom = command.and_then(|c| c.split_first());
+        let (shell_cfg, integrated) = match custom {
+            Some((prog, args)) => (Shell::new(prog.clone(), args.to_vec()), false),
+            None => {
+                let l = shell::prepare(shell, &mut env);
+                (Shell::new(l.program, l.args), l.integrated)
             }
-        } else {
-            Shell::new(shell.to_string(), Vec::new())
         };
 
         let pty_opts = PtyOptions {
@@ -135,6 +142,7 @@ impl TerminalSession {
         let pty = tty::new(&pty_opts, window_size, 0)?;
         let child_pid = pty.child().id();
 
+        let pty = tee::TeePty::new(pty, proxy.tx.clone())?;
         let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)?;
         let sender: EventLoopSender = event_loop.channel();
         let notifier = Notifier(sender);
@@ -142,6 +150,7 @@ impl TerminalSession {
 
         Ok(Self {
             term,
+            integrated,
             notifier,
             child_pid,
             rx: RefCell::new(Some(rx)),
@@ -263,5 +272,18 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
+    }
+}
+
+impl TerminalSession {
+    /// PID procesu na pierwszym planie terminala.
+    pub fn foreground_pid(&self) -> Option<i32> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child_pid)).ok()?;
+        let rest = &stat[stat.rfind(')')? + 2..];
+        rest.split_whitespace().nth(5)?.parse().ok().filter(|&p| p > 0)
+    }
+
+    pub fn columns(&self) -> usize {
+        self.term.lock().columns()
     }
 }

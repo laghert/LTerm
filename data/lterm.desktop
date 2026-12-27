@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=LTerm
-Comment=GPU-accelerated Libadwaita terminal emulator (crystal-term)
+Comment=Terminal z blokami poleceń i agentami AI
 Exec=lterm
 Icon=lterm
 Terminal=false

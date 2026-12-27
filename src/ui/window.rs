@@ -1,20 +1,22 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+//! Okno: pasek kart po lewej, nagłówek, szukanie i obszar kart z podziałami.
+
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use adw::prelude::*;
-use gtk4::gdk;
-use gtk4::gio;
-use gtk4::glib;
-use libadwaita as adw;
+use gtk4::prelude::*;
+use gtk4::{gdk, gio, glib, pango};
 
-use crate::config::{ColorSchemePreference, Config};
+use crate::agents;
+use crate::config::Config;
+use crate::input::{self, History};
 use crate::themes::Theme;
-use crate::ui::palette::show_command_palette;
-use crate::ui::preferences::show_preferences;
-use crate::ui::shortcuts::show_shortcuts_dialog;
+use crate::ui::pane::Pane;
+use crate::ui::sheet::{Sheets, card};
+use crate::ui::sidebar::{self, Status};
 use crate::ui::terminal_view::TerminalView;
+use crate::ui::{palette, preferences, style};
 
 #[derive(Clone)]
 pub struct LaunchOptions {
@@ -24,184 +26,208 @@ pub struct LaunchOptions {
     pub dropdown: bool,
 }
 
-pub struct TabState {
-    pub root: gtk4::Box,
-    pub panes: HashMap<u32, TerminalView>,
-    pub active_pane_id: u32,
+struct Tab {
+    id: u32,
+    root: gtk4::Box,
+    panes: Vec<(u32, Rc<Pane>)>,
+    active: u32,
+    title: String,
+    agent: Option<&'static str>,
+    /// Agent skończył, a karta nie była oglądana.
+    done: bool,
+}
+
+impl Tab {
+    fn pane(&self) -> Option<&Rc<Pane>> {
+        self.panes.iter().find(|p| p.0 == self.active).or(self.panes.first()).map(|p| &p.1)
+    }
 }
 
 pub struct LTermWindow {
-    pub window: adw::ApplicationWindow,
-    app: adw::Application,
-    tab_view: adw::TabView,
-    tab_bar: adw::TabBar,
-    tab_overview: adw::TabOverview,
-    search_bar: gtk4::SearchBar,
-    search_entry: gtk4::SearchEntry,
+    pub window: gtk4::ApplicationWindow,
+    app: gtk4::Application,
     config: Rc<RefCell<Config>>,
-    tabs: Rc<RefCell<HashMap<u32, TabState>>>,
-    next_id: Rc<RefCell<u32>>,
-    css_provider: gtk4::CssProvider,
+    history: Rc<RefCell<History>>,
+    tabs: RefCell<Vec<Tab>>,
+    selected: Cell<u32>,
+    next_id: Cell<u32>,
+    css: gtk4::CssProvider,
+    stack: gtk4::Stack,
+    sidebar: gtk4::Box,
+    tab_list: gtk4::Box,
+    shown: RefCell<Vec<sidebar::Item>>,
+    header_controls: gtk4::WindowControls,
+    header_title: gtk4::Label,
+    search: gtk4::Revealer,
+    search_entry: gtk4::SearchEntry,
+    search_count: gtk4::Label,
+    sheets: Sheets,
 }
 
+fn icon_button(icon: &str, tip: &str, action: &str) -> gtk4::Button {
+    gtk4::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tip)
+        .action_name(action)
+        .focus_on_click(false)
+        .css_classes(["lt-icon"])
+        .build()
+}
+
+fn controls() -> gtk4::WindowControls {
+    let c = gtk4::WindowControls::new(gtk4::PackType::Start);
+    c.set_decoration_layout(Some("close,minimize,maximize:"));
+    c.set_valign(gtk4::Align::Center);
+    c
+}
+
+/// Nazwa, klawisze (puste = brak) i akcja okna.
+const ACTIONS: &[(&str, &[&str], &str)] = &[
+    ("Nowa karta", &["<Ctrl><Shift>t"], "new-tab"),
+    ("Zamknij kartę", &["<Ctrl><Shift>w"], "close-tab"),
+    ("Nowe okno", &["<Ctrl><Shift>n"], "new-window"),
+    ("Podziel w prawo", &["<Ctrl><Shift>d"], "split-horizontal"),
+    ("Podziel w dół", &["<Ctrl><Shift>e"], "split-vertical"),
+    ("Zamknij okienko", &["<Ctrl><Shift>x"], "close-pane"),
+    ("Następne okienko", &["<Ctrl><Shift>o"], "cycle-pane"),
+    ("Następna karta", &["<Ctrl>Tab"], "next-tab"),
+    ("Poprzednia karta", &["<Ctrl><Shift>Tab", "<Ctrl><Shift>ISO_Left_Tab"], "prev-tab"),
+    ("Pokaż lub ukryj pasek kart", &["<Ctrl><Shift>b"], "toggle-sidebar"),
+    ("Szukaj", &["<Ctrl><Shift>f"], "search"),
+    ("Wyczyść bloki", &["<Ctrl><Shift>k"], "clear-blocks"),
+    ("Zapisz historię terminala…", &["<Ctrl><Shift>s"], "save-scrollback"),
+    ("Paleta poleceń", &["<Ctrl><Shift>p"], "command-palette"),
+    ("Ustawienia", &["<Ctrl>comma"], "preferences"),
+    ("Powiększ", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"], "zoom-in"),
+    ("Pomniejsz", &["<Ctrl>minus", "<Ctrl>KP_Subtract"], "zoom-out"),
+    ("Domyślny rozmiar", &["<Ctrl>0", "<Ctrl>KP_0"], "zoom-reset"),
+    ("Pełny ekran", &["F11"], "fullscreen"),
+];
+
 impl LTermWindow {
-    pub fn new(
-        app: &adw::Application,
-        config: Rc<RefCell<Config>>,
-        opts: LaunchOptions,
-    ) -> Rc<Self> {
+    pub fn new(app: &gtk4::Application, config: Rc<RefCell<Config>>, opts: LaunchOptions) -> Rc<Self> {
         let cfg = config.borrow().clone();
-
-        let (def_w, def_h) = if opts.dropdown {
-            (1160, 420)
-        } else {
-            (cfg.window_width, cfg.window_height)
-        };
-
-        let window = adw::ApplicationWindow::builder()
+        let (w, h) = if opts.dropdown { (1160, 420) } else { (cfg.window_width.max(900), cfg.window_height.max(560)) };
+        let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .title(opts.title.as_deref().unwrap_or("LTerm"))
-            .default_width(def_w)
-            .default_height(def_h)
+            .default_width(w)
+            .default_height(h)
             .decorated(!opts.dropdown)
+            .css_classes(["lterm"])
             .build();
-        window.add_css_class("lterm-window");
-        if opts.dropdown {
-            window.add_css_class("lterm-dropdown");
+        // Pusty pasek tytułu: dekoracje po stronie klienta, kropki rysujemy sami.
+        let none = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        none.add_css_class("lt-titlebar-none");
+        none.set_visible(false);
+        window.set_titlebar(Some(&none));
+
+        let display = gdk::Display::default().expect("display");
+        calcite::style::install(&display);
+        let css = gtk4::CssProvider::new();
+        gtk4::style_context_add_provider_for_display(&display, &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        if let Some(s) = gtk4::Settings::default() {
+            s.set_property("gtk-application-prefer-dark-theme", cfg.active_theme().is_dark);
         }
 
-        let css_provider = gtk4::CssProvider::new();
-        gtk4::style_context_add_provider_for_display(
-            &gdk::Display::default().expect("Display"),
-            &css_provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        // Pasek boczny.
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        top.append(&controls());
+        let name = gtk4::Label::builder().label("LTerm").xalign(0.0).hexpand(true).margin_start(8).css_classes(["heading"]).build();
+        top.append(&name);
+        top.append(&icon_button("view-dual-symbolic", "Podziel w prawo (Ctrl+Shift+D)", "win.split-horizontal"));
+        top.append(&icon_button("list-add-symbolic", "Nowa karta (Ctrl+Shift+T)", "win.new-tab"));
+        let tab_list = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let tab_scroll = gtk4::ScrolledWindow::builder()
+            .child(&tab_list)
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let find = gtk4::Button::builder().label("Paleta poleceń   Ctrl+Shift+P").action_name("win.command-palette").focus_on_click(false).css_classes(["lt-button"]).build();
+        let prefs = gtk4::Button::builder().label("Ustawienia").action_name("win.preferences").focus_on_click(false).css_classes(["lt-button"]).build();
+        let side = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        side.add_css_class("lt-sidebar");
+        side.set_hexpand(false);
+        side.append(&gtk4::WindowHandle::builder().child(&top).build());
+        side.append(&find);
+        side.append(&tab_scroll);
+        side.append(&prefs);
 
-        let tab_view = adw::TabView::new();
-        let tab_bar = adw::TabBar::builder()
-            .view(&tab_view)
-            .autohide(!cfg.show_tab_bar_single)
-            .expand_tabs(true)
-            .build();
+        // Nagłówek.
+        let header_controls = controls();
+        header_controls.set_visible(false);
+        let header_title = gtk4::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::Start).css_classes(["lt-dim"]).build();
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        header.add_css_class("lt-header");
+        header.append(&header_controls);
+        header.append(&icon_button("sidebar-show-symbolic", "Pasek kart (Ctrl+Shift+B)", "win.toggle-sidebar"));
+        header.append(&header_title);
+        header.append(&icon_button("system-search-symbolic", "Szukaj (Ctrl+Shift+F)", "win.search"));
 
-        let header = adw::HeaderBar::new();
-        let new_tab_btn = gtk4::Button::builder()
-            .icon_name("tab-new-symbolic")
-            .tooltip_text("New Tab (Ctrl+Shift+T)")
-            .action_name("win.new-tab")
-            .build();
-        header.pack_start(&new_tab_btn);
-
-        let split_h_btn = gtk4::Button::builder()
-            .icon_name("view-dual-symbolic")
-            .tooltip_text("Split Right (Ctrl+Shift+D)")
-            .action_name("win.split-horizontal")
-            .build();
-        header.pack_start(&split_h_btn);
-
-        let overview_btn = gtk4::Button::builder()
-            .icon_name("view-grid-symbolic")
-            .tooltip_text("Tab Overview")
-            .action_name("win.tab-overview")
-            .build();
-        header.pack_end(&overview_btn);
-
-        let search_btn = gtk4::ToggleButton::builder()
-            .icon_name("system-search-symbolic")
-            .tooltip_text("Find in Terminal (Ctrl+Shift+F)")
-            .build();
-        header.pack_end(&search_btn);
-
-        let menu = Self::build_menu(&cfg);
-        let menu_btn = gtk4::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
-            .menu_model(&menu)
-            .tooltip_text("Main Menu")
-            .build();
-        header.pack_end(&menu_btn);
-
-        // Search bar
-        let search_entry = gtk4::SearchEntry::builder()
-            .placeholder_text("Search terminal...")
-            .hexpand(true)
-            .build();
-        let prev_btn = gtk4::Button::builder()
-            .icon_name("go-up-symbolic")
-            .tooltip_text("Previous Match")
-            .build();
-        let next_btn = gtk4::Button::builder()
-            .icon_name("go-down-symbolic")
-            .tooltip_text("Next Match")
-            .build();
-
-        let search_count_label = gtk4::Label::builder()
-            .label("")
-            .css_classes(["dim-label", "caption", "numeric"])
-            .margin_start(4)
-            .margin_end(4)
-            .build();
-        let search_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        search_box.set_margin_start(12);
-        search_box.set_margin_end(12);
-        search_box.set_margin_top(4);
-        search_box.set_margin_bottom(4);
+        let search_entry = gtk4::SearchEntry::builder().placeholder_text("Szukaj w blokach i terminalu…").hexpand(true).build();
+        let search_count = gtk4::Label::builder().css_classes(["lt-dim"]).build();
+        let search_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        search_box.add_css_class("lt-header");
         search_box.append(&search_entry);
-        search_box.append(&search_count_label);
-        search_box.append(&prev_btn);
-        search_box.append(&next_btn);
+        search_box.append(&search_count);
+        let search = gtk4::Revealer::builder().child(&search_box).build();
 
-        let search_bar = gtk4::SearchBar::builder()
-            .child(&search_box)
-            .show_close_button(true)
-            .build();
-        search_bar.connect_entry(&search_entry);
-        search_btn
-            .bind_property("active", &search_bar, "search-mode-enabled")
-            .bidirectional()
-            .sync_create()
-            .build();
+        let stack = gtk4::Stack::new();
+        stack.set_vexpand(true);
+        stack.set_hexpand(true);
+        let main = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        main.append(&gtk4::WindowHandle::builder().child(&header).build());
+        main.append(&search);
+        main.append(&stack);
 
-        let toolbar_view = adw::ToolbarView::new();
-        toolbar_view.add_top_bar(&header);
-        toolbar_view.add_top_bar(&tab_bar);
-        toolbar_view.add_top_bar(&search_bar);
-        toolbar_view.set_content(Some(&tab_view));
+        let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        body.append(&side);
+        body.append(&main);
 
-        let tab_overview = adw::TabOverview::builder()
-            .view(&tab_view)
-            .child(&toolbar_view)
-            .enable_new_tab(true)
-            .build();
-
-        window.set_content(Some(&tab_overview));
+        let sheets = Sheets::new();
+        let overlay = gtk4::Overlay::new();
+        overlay.set_child(Some(&body));
+        overlay.add_overlay(&sheets.layer);
+        window.set_child(Some(&overlay));
 
         let win = Rc::new(Self {
             window,
             app: app.clone(),
-            tab_view,
-            tab_bar,
-            tab_overview,
-            search_bar,
-            search_entry,
             config,
-            tabs: Rc::new(RefCell::new(HashMap::new())),
-            next_id: Rc::new(RefCell::new(1)),
-            css_provider,
+            history: Rc::new(RefCell::new(History::load())),
+            tabs: RefCell::new(Vec::new()),
+            selected: Cell::new(0),
+            next_id: Cell::new(1),
+            css,
+            stack,
+            sidebar: side,
+            tab_list,
+            shown: RefCell::new(Vec::new()),
+            header_controls,
+            header_title,
+            search,
+            search_entry,
+            search_count,
+            sheets,
+        });
+        if opts.dropdown {
+            win.toggle_sidebar();
+        }
+        win.apply();
+        win.setup_actions();
+        win.setup_search();
+        let w = Rc::downgrade(&win);
+        win.sheets.set_on_close(move || {
+            if let Some(w) = w.upgrade() {
+                w.focus_active();
+            }
         });
 
-        win.apply_theme_and_config();
-        win.setup_actions(app);
-        win.setup_tab_signals();
-        win.setup_search_signals(&prev_btn, &next_btn, &search_count_label);
-        win.setup_shortcuts();
-
-        // Restore session or spawn initial tab
         let restored = if cfg.restore_session && opts.command.is_none() && opts.working_dir.is_none() {
             Config::load_session()
         } else {
             Vec::new()
         };
-
         if restored.is_empty() {
             win.add_tab(opts.working_dir, opts.command);
         } else {
@@ -210,1167 +236,623 @@ impl LTermWindow {
             }
         }
 
-        // Save window size + session on close and keep Rc<LTermWindow> alive while window is open
-        {
-            let cfg_ref = win.config.clone();
-            let w_ref = win.window.clone();
-            let tabs_ref = win.tabs.clone();
-            let is_dropdown = opts.dropdown;
-            let keep_alive: Rc<RefCell<Option<Rc<LTermWindow>>>> =
-                Rc::new(RefCell::new(Some(win.clone())));
-            win.window.connect_close_request(move |_| {
-                if !is_dropdown {
-                    let (w, h) = (w_ref.width(), w_ref.height());
-                    if w > 100 && h > 100 {
-                        let mut cfg = cfg_ref.borrow_mut();
-                        cfg.window_width = w;
-                        cfg.window_height = h;
-                        let _ = cfg.save();
-                    }
+        let w = Rc::downgrade(&win);
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let Some(w) = w.upgrade() else { return glib::ControlFlow::Break };
+            w.refresh();
+            glib::ControlFlow::Continue
+        });
+
+        // Zapis rozmiaru i sesji; okno trzyma przy życiu własny stan.
+        let keep = RefCell::new(Some(win.clone()));
+        let dropdown = opts.dropdown;
+        win.window.connect_close_request(move |_| {
+            if let Some(win) = keep.borrow_mut().take() {
+                if !dropdown && !win.window.is_maximized() {
+                    let mut cfg = win.config.borrow_mut();
+                    cfg.window_width = win.window.width();
+                    cfg.window_height = win.window.height();
+                    let _ = cfg.save();
                 }
-                let cwds: Vec<PathBuf> = tabs_ref
-                    .borrow()
-                    .values()
-                    .filter_map(|t| {
-                        t.panes
-                            .get(&t.active_pane_id)
-                            .and_then(|p| p.session.current_working_dir())
-                    })
-                    .collect();
+                let cwds: Vec<PathBuf> = win.tabs.borrow().iter().filter_map(|t| t.pane()?.view.session.current_working_dir()).collect();
                 Config::save_session(&cwds);
-
-                keep_alive.borrow_mut().take();
-                glib::Propagation::Proceed
-            });
-        }
-
+                win.tabs.borrow_mut().clear();
+            }
+            glib::Propagation::Proceed
+        });
         win
     }
 
-    fn build_menu(cfg: &Config) -> gio::Menu {
-        let menu = gio::Menu::new();
-
-        let win_sec = gio::Menu::new();
-        win_sec.append(Some("New Tab"), Some("win.new-tab"));
-        win_sec.append(Some("New Window"), Some("win.new-window"));
-        win_sec.append(Some("Split Right"), Some("win.split-horizontal"));
-        win_sec.append(Some("Split Down"), Some("win.split-vertical"));
-        menu.append_section(None, &win_sec);
-
-        if !cfg.profiles.is_empty() {
-            let prof_menu = gio::Menu::new();
-            for (idx, prof) in cfg.profiles.iter().enumerate() {
-                let item = gio::MenuItem::new(Some(&prof.name), None);
-                item.set_action_and_target_value(
-                    Some("win.new-tab-profile"),
-                    Some(&(idx as i32).to_variant()),
-                );
-                prof_menu.append_item(&item);
-            }
-            menu.append_submenu(Some("New Tab with Profile"), &prof_menu);
-        }
-
-        let theme_menu = gio::Menu::new();
-        for theme in Theme::all_themes() {
-            let item = gio::MenuItem::new(Some(&theme.name), None);
-            item.set_action_and_target_value(
-                Some("win.set-theme"),
-                Some(&theme.id.to_variant()),
-            );
-            theme_menu.append_item(&item);
-        }
-        menu.append_submenu(Some("Theme"), &theme_menu);
-
-        let zoom_sec = gio::Menu::new();
-        zoom_sec.append(Some("Zoom In"), Some("win.zoom-in"));
-        zoom_sec.append(Some("Zoom Out"), Some("win.zoom-out"));
-        zoom_sec.append(Some("Reset Zoom"), Some("win.zoom-reset"));
-        menu.append_section(None, &zoom_sec);
-
-        let prefs_sec = gio::Menu::new();
-        prefs_sec.append(Some("Command Palette"), Some("win.command-palette"));
-        prefs_sec.append(Some("Save Scrollback Log…"), Some("win.save-scrollback"));
-        prefs_sec.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
-        prefs_sec.append(Some("Preferences"), Some("win.preferences"));
-        prefs_sec.append(Some("About LTerm"), Some("win.about"));
-        menu.append_section(None, &prefs_sec);
-
-        menu
-    }
-
     fn alloc_id(&self) -> u32 {
-        let mut n = self.next_id.borrow_mut();
-        let cur = *n;
-        *n += 1;
-        cur
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
     }
 
-    fn create_pane_view(
+    fn active_pane(&self) -> Option<Rc<Pane>> {
+        let id = self.selected.get();
+        self.tabs.borrow().iter().find(|t| t.id == id)?.pane().cloned()
+    }
+
+    fn focus_active(&self) {
+        if let Some(p) = self.active_pane() {
+            p.focus();
+        }
+    }
+
+    fn create_pane(
         self: &Rc<Self>,
         tab_id: u32,
-        pane_id: u32,
-        working_dir: Option<PathBuf>,
+        cwd: Option<PathBuf>,
         command: Option<Vec<String>>,
-        local_theme_id: Option<String>,
-    ) -> anyhow::Result<TerminalView> {
-        let view = TerminalView::new_with_theme(self.config.clone(), working_dir, command, local_theme_id)?;
-        view.container.set_widget_name(&format!("pane-{pane_id}"));
+        theme: Option<String>,
+    ) -> Option<(u32, Rc<Pane>)> {
+        let view = match TerminalView::new_with_theme(self.config.clone(), cwd, command, theme) {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("Nie udało się uruchomić terminala: {e}");
+                return None;
+            }
+        };
+        let id = self.alloc_id();
+        let pane = Pane::new(view, self.history.clone());
 
-        // Focus tracking -> updates active_pane_id
-        {
-            let tabs = self.tabs.clone();
-            view.set_on_focused(move || {
-                if let Some(tab) = tabs.borrow_mut().get_mut(&tab_id) {
-                    tab.active_pane_id = pane_id;
-                }
-            });
-        }
-
-        // Title updates
-        {
-            let tab_view = self.tab_view.clone();
-            let win_clone = self.window.clone();
-            let tabs = self.tabs.clone();
-            view.set_on_title_changed(move |title| {
-                let target_root = tabs.borrow().get(&tab_id).map(|t| t.root.clone());
-                if let Some(root) = target_root {
-                    let page = tab_view.page(&root);
-                    page.set_title(title);
-                    if tab_view.selected_page().as_ref() == Some(&page) {
-                        win_clone.set_title(Some(title));
+        let w = Rc::downgrade(self);
+        pane.view.set_on_focused(move || {
+            if let Some(w) = w.upgrade() {
+                if let Ok(mut tabs) = w.tabs.try_borrow_mut() {
+                    if let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) {
+                        t.active = id;
                     }
                 }
-            });
-        }
-
-        // Command-done notification
-        {
-            let app = self.app.clone();
-            let tabs = self.tabs.clone();
-            let tab_view = self.tab_view.clone();
-            view.set_on_command_done(move || {
-                let title = tabs
-                    .borrow()
-                    .get(&tab_id)
-                    .map(|t| tab_view.page(&t.root).title().to_string())
-                    .unwrap_or_else(|| "LTerm".to_string());
-                let notif = gio::Notification::new("Command Finished");
-                notif.set_body(Some(&format!("Process completed in \"{title}\"")));
-                app.send_notification(Some("lterm-cmd-done"), &notif);
-            });
-        }
-
-        // Pane exit -> remove pane or close tab
-        {
-            let w_weak = Rc::downgrade(self);
-            view.set_on_exit(move || {
-                if let Some(win) = w_weak.upgrade() {
-                    win.close_pane(tab_id, pane_id);
+            }
+        });
+        let w = Rc::downgrade(self);
+        pane.view.set_on_title_changed(move |title| {
+            if let Some(w) = w.upgrade() {
+                if let Some(t) = w.tabs.borrow_mut().iter_mut().find(|t| t.id == tab_id) {
+                    t.title = title.to_string();
                 }
-            });
-        }
-
-        Ok(view)
+            }
+        });
+        let w = Rc::downgrade(self);
+        pane.view.set_on_command_done(move || {
+            if let Some(w) = w.upgrade() {
+                if !w.window.is_active() {
+                    let n = gio::Notification::new("Polecenie zakończone");
+                    w.app.send_notification(Some("lterm-done"), &n);
+                }
+            }
+        });
+        let w = Rc::downgrade(self);
+        pane.view.set_on_exit(move || {
+            if let Some(w) = w.upgrade() {
+                w.close_pane(tab_id, id);
+            }
+        });
+        let w = Rc::downgrade(self);
+        pane.set_on_ask_agent(move |cwd, prompt| {
+            let (Some(w), Some(agent)) = (w.upgrade(), agents::installed()) else { return };
+            w.add_tab(Some(cwd), None);
+            if let Some(p) = w.active_pane() {
+                let quoted = format!("'{}'", prompt.replace('\'', "'\\''"));
+                if p.view.session.integrated {
+                    p.queue(format!("{agent} {quoted}"));
+                }
+            }
+        });
+        Some((id, pane))
     }
 
-    pub fn add_tab(self: &Rc<Self>, working_dir: Option<PathBuf>, command: Option<Vec<String>>) {
-        self.add_tab_with_theme(working_dir, command, None);
+    pub fn add_tab(self: &Rc<Self>, cwd: Option<PathBuf>, command: Option<Vec<String>>) {
+        self.add_tab_with_theme(cwd, command, None);
     }
 
-    pub fn add_tab_with_theme(
-        self: &Rc<Self>,
-        working_dir: Option<PathBuf>,
-        command: Option<Vec<String>>,
-        local_theme_id: Option<String>,
-    ) {
-        let cwd = working_dir.or_else(|| self.active_terminal_cwd());
+    fn add_tab_with_theme(self: &Rc<Self>, cwd: Option<PathBuf>, command: Option<Vec<String>>, theme: Option<String>) {
+        let cwd = cwd.or_else(|| self.active_pane().map(|p| p.cwd()));
         let tab_id = self.alloc_id();
-        let pane_id = self.alloc_id();
-
-        let view = match self.create_pane_view(tab_id, pane_id, cwd, command, local_theme_id) {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("Failed to spawn terminal: {e}");
-                return;
-            }
-        };
-
+        let Some((pane_id, pane)) = self.create_pane(tab_id, cwd, command, theme) else { return };
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        root.set_hexpand(true);
-        root.set_vexpand(true);
-        root.set_widget_name(&format!("tab-{tab_id}"));
-        root.append(&view.container);
-
-        let mut panes = HashMap::new();
-        panes.insert(pane_id, view.clone());
-        self.tabs.borrow_mut().insert(
-            tab_id,
-            TabState {
-                root: root.clone(),
-                panes,
-                active_pane_id: pane_id,
-            },
-        );
-
-        let page = self.tab_view.append(&root);
-        page.set_title("LTerm");
-        self.tab_view.set_selected_page(&page);
-        view.focus();
+        root.append(&pane.root);
+        self.stack.add_child(&root);
+        self.tabs.borrow_mut().push(Tab {
+            id: tab_id,
+            root,
+            panes: vec![(pane_id, pane)],
+            active: pane_id,
+            title: String::new(),
+            agent: None,
+            done: false,
+        });
+        self.select(tab_id);
     }
 
-    pub fn split_active_pane(self: &Rc<Self>, orientation: gtk4::Orientation) {
-        let Some((tab_id, active_pane_id, active_view)) = self.active_tab_and_pane() else {
-            return;
-        };
-        let cwd = active_view.session.current_working_dir();
-        let new_pane_id = self.alloc_id();
-        let new_view = match self.create_pane_view(tab_id, new_pane_id, cwd, None, None) {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("Failed to split pane: {e}");
-                return;
+    fn select(self: &Rc<Self>, id: u32) {
+        let root = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(t) = tabs.iter_mut().find(|t| t.id == id) else { return };
+            t.done = false;
+            for (_, p) in &t.panes {
+                p.view.attention.set(false);
             }
+            t.root.clone()
         };
+        self.selected.set(id);
+        self.stack.set_visible_child(&root);
+        calcite::motion::fade_in(&root);
+        self.focus_active();
+        self.refresh();
+    }
 
-        let target_widget = active_view.container.clone();
-        let Some(parent) = target_widget.parent() else {
-            return;
+    fn step_tab(self: &Rc<Self>, step: isize) {
+        let next = {
+            let tabs = self.tabs.borrow();
+            let n = tabs.len() as isize;
+            let Some(i) = tabs.iter().position(|t| t.id == self.selected.get()) else { return };
+            tabs[((i as isize + step + n) % n) as usize].id
         };
+        self.select(next);
+    }
 
-        let alloc_w = target_widget.width();
-        let alloc_h = target_widget.height();
-
+    fn split(self: &Rc<Self>, orientation: gtk4::Orientation) {
+        let tab_id = self.selected.get();
+        let Some(active) = self.active_pane() else { return };
+        let Some((id, pane)) = self.create_pane(tab_id, Some(active.cwd()), None, None) else { return };
+        let old = active.root.clone().upcast::<gtk4::Widget>();
+        let Some(parent) = old.parent() else { return };
         let paned = gtk4::Paned::new(orientation);
         paned.set_hexpand(true);
         paned.set_vexpand(true);
-        paned.set_resize_start_child(true);
-        paned.set_resize_end_child(true);
         paned.set_shrink_start_child(false);
         paned.set_shrink_end_child(false);
-        paned.set_wide_handle(true);
+        let size = if orientation == gtk4::Orientation::Horizontal { old.width() } else { old.height() };
 
-        if let Some(box_parent) = parent.downcast_ref::<gtk4::Box>() {
-            box_parent.remove(&target_widget);
-            paned.set_start_child(Some(&target_widget));
-            paned.set_end_child(Some(&new_view.container));
-            box_parent.append(&paned);
-        } else if let Some(paned_parent) = parent.downcast_ref::<gtk4::Paned>() {
-            let is_start = paned_parent
-                .start_child()
-                .is_some_and(|c| c == target_widget);
-            if is_start {
-                paned_parent.set_start_child(None::<&gtk4::Widget>);
-                paned.set_start_child(Some(&target_widget));
-                paned.set_end_child(Some(&new_view.container));
-                paned_parent.set_start_child(Some(&paned));
+        if let Some(b) = parent.downcast_ref::<gtk4::Box>() {
+            b.remove(&old);
+            b.append(&paned);
+        } else if let Some(p) = parent.downcast_ref::<gtk4::Paned>() {
+            if p.start_child().is_some_and(|c| c == old) {
+                p.set_start_child(Some(&paned));
             } else {
-                paned_parent.set_end_child(None::<&gtk4::Widget>);
-                paned.set_start_child(Some(&target_widget));
-                paned.set_end_child(Some(&new_view.container));
-                paned_parent.set_end_child(Some(&paned));
+                p.set_end_child(Some(&paned));
             }
         }
-
-        let pos = if orientation == gtk4::Orientation::Horizontal {
-            alloc_w / 2
-        } else {
-            alloc_h / 2
-        };
-        if pos > 20 {
-            paned.set_position(pos);
+        paned.set_start_child(Some(&old));
+        paned.set_end_child(Some(&pane.root));
+        if size > 40 {
+            paned.set_position(size / 2);
         }
-
-        if let Some(tab) = self.tabs.borrow_mut().get_mut(&tab_id) {
-            let _ = active_pane_id;
-            tab.panes.insert(new_pane_id, new_view.clone());
-            tab.active_pane_id = new_pane_id;
+        if let Some(t) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == tab_id) {
+            t.panes.push((id, pane.clone()));
+            t.active = id;
         }
-        new_view.focus();
+        pane.focus();
     }
 
-    pub fn close_pane(self: &Rc<Self>, tab_id: u32, pane_id: u32) {
-        let pane_count = self
+    fn close_pane(self: &Rc<Self>, tab_id: u32, pane_id: u32) {
+        let removed = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+            if t.panes.len() <= 1 {
+                None
+            } else {
+                let Some(i) = t.panes.iter().position(|p| p.0 == pane_id) else { return };
+                let (_, pane) = t.panes.remove(i);
+                t.active = t.panes[0].0;
+                Some(pane)
+            }
+        };
+        let Some(pane) = removed else {
+            self.remove_tab(tab_id);
+            return;
+        };
+        let w = pane.root.clone().upcast::<gtk4::Widget>();
+        if let Some(paned) = w.parent().and_downcast::<gtk4::Paned>() {
+            let sibling = if paned.start_child().is_some_and(|c| c == w) { paned.end_child() } else { paned.start_child() };
+            paned.set_start_child(None::<&gtk4::Widget>);
+            paned.set_end_child(None::<&gtk4::Widget>);
+            if let (Some(sib), Some(up)) = (sibling, paned.parent()) {
+                if let Some(b) = up.downcast_ref::<gtk4::Box>() {
+                    b.remove(&paned);
+                    b.append(&sib);
+                } else if let Some(g) = up.downcast_ref::<gtk4::Paned>() {
+                    if g.start_child().is_some_and(|c| c == *paned.upcast_ref::<gtk4::Widget>()) {
+                        g.set_start_child(Some(&sib));
+                    } else {
+                        g.set_end_child(Some(&sib));
+                    }
+                }
+            }
+        }
+        self.focus_active();
+    }
+
+    fn remove_tab(self: &Rc<Self>, id: u32) {
+        let (root, next, empty) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(i) = tabs.iter().position(|t| t.id == id) else { return };
+            let tab = tabs.remove(i);
+            let next = tabs.get(i.min(tabs.len().saturating_sub(1))).map(|t| t.id);
+            (tab.root, next, tabs.is_empty())
+        };
+        self.stack.remove(&root);
+        if empty {
+            self.window.close();
+        } else if id == self.selected.get() {
+            if let Some(next) = next {
+                self.select(next);
+            }
+        } else {
+            self.refresh();
+        }
+    }
+
+    /// Zamyka kartę; przy działającym procesie najpierw pyta.
+    fn request_close(self: &Rc<Self>, id: u32) {
+        let busy = self
             .tabs
             .borrow()
-            .get(&tab_id)
-            .map(|t| t.panes.len())
-            .unwrap_or(0);
-
-        if pane_count <= 1 {
-            let root_opt = self.tabs.borrow_mut().remove(&tab_id).map(|t| t.root);
-            if let Some(root) = root_opt {
-                let page = self.tab_view.page(&root);
-                self.tab_view.close_page(&page);
-            }
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.panes.iter().any(|p| p.1.view.session.has_foreground_process()));
+        if !busy || !self.config.borrow().confirm_close_running {
+            self.remove_tab(id);
             return;
         }
-
-        let removed_view = self
-            .tabs
-            .borrow_mut()
-            .get_mut(&tab_id)
-            .and_then(|t| t.panes.remove(&pane_id));
-        let Some(view) = removed_view else {
-            return;
-        };
-
-        let closing_widget = view.container.clone();
-        if let Some(parent) = closing_widget.parent() {
-            if let Some(paned) = parent.downcast_ref::<gtk4::Paned>() {
-                let is_start = paned
-                    .start_child()
-                    .is_some_and(|c| c == closing_widget);
-                let sibling = if is_start {
-                    paned.end_child()
-                } else {
-                    paned.start_child()
-                };
-                paned.set_start_child(None::<&gtk4::Widget>);
-                paned.set_end_child(None::<&gtk4::Widget>);
-
-                if let (Some(sib), Some(grandparent)) = (sibling, paned.parent()) {
-                    if let Some(gp_box) = grandparent.downcast_ref::<gtk4::Box>() {
-                        gp_box.remove(paned);
-                        gp_box.append(&sib);
-                    } else if let Some(gp_paned) = grandparent.downcast_ref::<gtk4::Paned>() {
-                        let paned_is_start = gp_paned
-                            .start_child()
-                            .is_some_and(|c| c == *paned.upcast_ref::<gtk4::Widget>());
-                        if paned_is_start {
-                            gp_paned.set_start_child(Some(&sib));
-                        } else {
-                            gp_paned.set_end_child(Some(&sib));
-                        }
-                    }
-                }
+        let c = card(380);
+        c.append(&gtk4::Label::builder().label("W tej karcie coś jeszcze działa. Zamknąć?").wrap(true).build());
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.set_halign(gtk4::Align::End);
+        let no = gtk4::Button::builder().label("Zostaw").css_classes(["lt-button"]).build();
+        let yes = gtk4::Button::builder().label("Zamknij").css_classes(["lt-button", "lt-primary"]).build();
+        row.append(&no);
+        row.append(&yes);
+        c.append(&row);
+        let s = self.sheets.clone();
+        no.connect_clicked(move |_| s.close());
+        let w = Rc::downgrade(self);
+        yes.connect_clicked(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.sheets.close();
+                w.remove_tab(id);
             }
-        }
-
-        // Focus another remaining pane in the tab
-        let next_focus = self.tabs.borrow_mut().get_mut(&tab_id).and_then(|t| {
-            let (&next_id, next_view) = t.panes.iter().next()?;
-            t.active_pane_id = next_id;
-            Some(next_view.clone())
         });
-        if let Some(nv) = next_focus {
-            nv.focus();
-        }
+        self.sheets.open(&c);
+        no.grab_focus();
     }
 
-    pub fn focus_pane_direction(&self, dx: f32, dy: f32) {
-        let Some(page) = self.tab_view.selected_page() else {
-            return;
-        };
-        let Some(tab_id) = page
-            .child()
-            .widget_name()
-            .strip_prefix("tab-")
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            return;
-        };
-
-        let target = {
+    /// Odświeża pasek boczny i nagłówek.
+    fn refresh(self: &Rc<Self>) {
+        let selected = self.selected.get();
+        let items: Vec<sidebar::Item> = {
             let mut tabs = self.tabs.borrow_mut();
-            let Some(tab) = tabs.get_mut(&tab_id) else {
-                return;
-            };
-            if tab.panes.len() <= 1 {
-                return;
-            }
-            let Some(active_view) = tab.panes.get(&tab.active_pane_id) else {
-                return;
-            };
-            let Some(active_bounds) = active_view.container.compute_bounds(&tab.root) else {
-                return;
-            };
-            let ax = active_bounds.x() + active_bounds.width() * 0.5;
-            let ay = active_bounds.y() + active_bounds.height() * 0.5;
-
-            let mut best: Option<(u32, f32)> = None;
-            for (&id, view) in &tab.panes {
-                if id == tab.active_pane_id {
-                    continue;
-                }
-                let Some(b) = view.container.compute_bounds(&tab.root) else {
-                    continue;
-                };
-                let cx = b.x() + b.width() * 0.5;
-                let cy = b.y() + b.height() * 0.5;
-                let vx = cx - ax;
-                let vy = cy - ay;
-
-                // Projection along requested direction must be strictly positive
-                let primary = vx * dx + vy * dy;
-                if primary <= 1.0 {
-                    continue;
-                }
-                // Secondary axis distance penalized to favor aligned panes
-                let secondary = (vx * dy - vy * dx).abs();
-                let score = primary + secondary * 2.5;
-                if best.is_none_or(|(_, best_score)| score < best_score) {
-                    best = Some((id, score));
-                }
-            }
-
-            if let Some((next_id, _)) = best {
-                tab.active_pane_id = next_id;
-                tab.panes.get(&next_id).cloned()
-            } else {
-                None
-            }
-        };
-
-        if let Some(v) = target {
-            v.focus();
-        }
-    }
-
-    pub fn cycle_pane(&self, forward: bool) {
-        let Some(page) = self.tab_view.selected_page() else {
-            return;
-        };
-        let Some(tab_id) = page
-            .child()
-            .widget_name()
-            .strip_prefix("tab-")
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            return;
-        };
-        let target = {
-            let mut tabs = self.tabs.borrow_mut();
-            let Some(tab) = tabs.get_mut(&tab_id) else {
-                return;
-            };
-            if tab.panes.len() <= 1 {
-                return;
-            }
-            let mut ids: Vec<u32> = tab.panes.keys().copied().collect();
-            ids.sort_unstable();
-            let cur_pos = ids
-                .iter()
-                .position(|&id| id == tab.active_pane_id)
-                .unwrap_or(0);
-            let next_pos = if forward {
-                (cur_pos + 1) % ids.len()
-            } else {
-                (cur_pos + ids.len() - 1) % ids.len()
-            };
-            let next_id = ids[next_pos];
-            tab.active_pane_id = next_id;
-            tab.panes.get(&next_id).cloned()
-        };
-        if let Some(v) = target {
-            v.focus();
-        }
-    }
-
-    fn active_tab_and_pane(&self) -> Option<(u32, u32, TerminalView)> {
-        let page = self.tab_view.selected_page()?;
-        let tab_id: u32 = page.child().widget_name().strip_prefix("tab-")?.parse().ok()?;
-        let tabs = self.tabs.borrow();
-        let tab = tabs.get(&tab_id)?;
-        let view = tab
-            .panes
-            .get(&tab.active_pane_id)
-            .or_else(|| tab.panes.values().next())?
-            .clone();
-        Some((tab_id, tab.active_pane_id, view))
-    }
-
-    fn active_terminal(&self) -> Option<TerminalView> {
-        self.active_tab_and_pane().map(|(_, _, v)| v)
-    }
-
-    fn active_terminal_cwd(&self) -> Option<PathBuf> {
-        self.active_terminal()
-            .and_then(|t| t.session.current_working_dir())
-    }
-
-    pub fn apply_theme_and_config(&self) {
-        let cfg = self.config.borrow().clone();
-        let theme = cfg.active_theme();
-
-        let style_mgr = adw::StyleManager::default();
-        match cfg.color_scheme {
-            ColorSchemePreference::System => {
-                style_mgr.set_color_scheme(adw::ColorScheme::Default);
-            }
-            ColorSchemePreference::Dark => {
-                style_mgr.set_color_scheme(adw::ColorScheme::ForceDark);
-            }
-            ColorSchemePreference::Light => {
-                style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
-            }
-        }
-
-        self.tab_bar.set_autohide(!cfg.show_tab_bar_single);
-
-        let bg = theme.background;
-        let fg = theme.foreground;
-        let accent = theme.accent;
-        let opacity = cfg.background_opacity;
-
-        let css = if cfg.tint_window_with_theme {
-            format!(
-                "
-                .lterm-window {{
-                    background-color: rgba({}, {}, {}, {:.3});
-                    color: {};
-                }}
-                .lterm-window headerbar,
-                .lterm-window tabbar {{
-                    background-color: rgba({}, {}, {}, {:.3});
-                    color: {};
-                    box-shadow: none;
-                    border-bottom: 1px solid alpha(currentColor, 0.08);
-                }}
-                .lterm-window headerbar button {{
-                    border-radius: 9999px;
-                    min-height: 28px;
-                    min-width: 28px;
-                }}
-                .lterm-window tabbar tab {{
-                    border-radius: 10px;
-                    margin: 4px 2px;
-                    color: alpha(currentColor, 0.68);
-                    background: transparent;
-                }}
-                .lterm-window tabbar tab:hover {{
-                    background-color: alpha(currentColor, 0.08);
-                    color: alpha(currentColor, 0.95);
-                }}
-                .lterm-window tabbar tab:selected,
-                .lterm-window tabbar tab:checked {{
-                    background-color: alpha(currentColor, 0.12);
-                    color: currentColor;
-                    box-shadow: inset 0 1px 0 alpha(currentColor, 0.14), inset 0 -2px 0 {};
-                }}
-                .lterm-window paned > separator {{
-                    background-color: alpha(currentColor, 0.12);
-                    min-width: 1px;
-                    min-height: 1px;
-                }}
-                .lterm-window searchbar > revealer > box {{
-                    background-color: @view_bg_color;
-                    color: @window_fg_color;
-                    border-bottom: 1px solid alpha(currentColor, 0.10);
-                    padding: 4px 10px;
-                }}
-                .lterm-window scrollbar.lterm-scrollbar trough {{
-                    background: transparent;
-                    border: none;
-                    min-width: 8px;
-                }}
-                .lterm-window scrollbar.lterm-scrollbar slider {{
-                    min-width: 5px;
-                    min-height: 28px;
-                    border-radius: 999px;
-                    background-color: alpha({}, 0.22);
-                }}
-                .lterm-window scrollbar.lterm-scrollbar slider:hover {{
-                    min-width: 7px;
-                    background-color: alpha({}, 0.40);
-                }}
-                ",
-                bg.r, bg.g, bg.b, opacity,
-                fg.to_css_hex(),
-                bg.r, bg.g, bg.b, (opacity + 0.03).min(1.0),
-                fg.to_css_hex(),
-                accent.to_css_hex(),
-                fg.to_css_hex(),
-                fg.to_css_hex(),
-            )
-        } else {
-            format!(
-                "
-                .lterm-window {{
-                    background-color: rgba({}, {}, {}, {:.3});
-                }}
-                ",
-                bg.r, bg.g, bg.b, opacity,
-            )
-        };
-        self.css_provider.load_from_string(&css);
-
-        for tab in self.tabs.borrow().values() {
-            for pane in tab.panes.values() {
-                pane.apply_config();
-            }
-        }
-    }
-
-    fn setup_actions(self: &Rc<Self>, app: &adw::Application) {
-        let w = Rc::downgrade(self);
-        let new_tab = gio::SimpleAction::new("new-tab", None);
-        new_tab.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                win.add_tab(None, None);
-            }
-        });
-        self.window.add_action(&new_tab);
-
-        let w = Rc::downgrade(self);
-        let new_tab_prof =
-            gio::SimpleAction::new("new-tab-profile", Some(glib::VariantTy::INT32));
-        new_tab_prof.connect_activate(move |_, param| {
-            if let (Some(win), Some(idx)) = (w.upgrade(), param.and_then(|v| v.get::<i32>())) {
-                let prof_opt = win.config.borrow().profiles.get(idx as usize).cloned();
-                if let Some(prof) = prof_opt {
-                    let cwd = if prof.working_dir.trim().is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(prof.working_dir.trim()))
-                    };
-                    let cmd = if prof.shell.trim().is_empty() {
-                        None
-                    } else {
-                        let mut parts = vec![prof.shell.trim().to_string()];
-                        if !prof.command.trim().is_empty() {
-                            parts.extend(prof.command.split_whitespace().map(|s| s.to_string()));
-                        }
-                        Some(parts)
-                    };
-                    let local_theme = if prof.theme_id.trim().is_empty() {
-                        None
-                    } else {
-                        Some(prof.theme_id.trim().to_string())
-                    };
-                    win.add_tab_with_theme(cwd, cmd, local_theme);
-                }
-            }
-        });
-        self.window.add_action(&new_tab_prof);
-
-        let w = Rc::downgrade(self);
-        let split_h = gio::SimpleAction::new("split-horizontal", None);
-        split_h.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                win.split_active_pane(gtk4::Orientation::Horizontal);
-            }
-        });
-        self.window.add_action(&split_h);
-
-        let w = Rc::downgrade(self);
-        let split_v = gio::SimpleAction::new("split-vertical", None);
-        split_v.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                win.split_active_pane(gtk4::Orientation::Vertical);
-            }
-        });
-        self.window.add_action(&split_v);
-
-        let w = Rc::downgrade(self);
-        let close_pane = gio::SimpleAction::new("close-pane", None);
-        close_pane.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                if let Some((tab_id, pane_id, _)) = win.active_tab_and_pane() {
-                    win.close_pane(tab_id, pane_id);
-                }
-            }
-        });
-        self.window.add_action(&close_pane);
-
-        let w = Rc::downgrade(self);
-        let close_tab = gio::SimpleAction::new("close-tab", None);
-        close_tab.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                if let Some(page) = win.tab_view.selected_page() {
-                    win.tab_view.close_page(&page);
-                }
-            }
-        });
-        self.window.add_action(&close_tab);
-
-        let app_clone = app.clone();
-        let cfg_clone = self.config.clone();
-        let w = Rc::downgrade(self);
-        let new_win = gio::SimpleAction::new("new-window", None);
-        new_win.connect_activate(move |_, _| {
-            let cwd = w.upgrade().and_then(|win| win.active_terminal_cwd());
-            let new_w = LTermWindow::new(
-                &app_clone,
-                cfg_clone.clone(),
-                LaunchOptions {
-                    working_dir: cwd,
-                    command: None,
-                    title: None,
-                    dropdown: false,
-                },
-            );
-            new_w.window.present();
-        });
-        self.window.add_action(&new_win);
-
-        let w = Rc::downgrade(self);
-        let overview = gio::SimpleAction::new("tab-overview", None);
-        overview.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                let open = win.tab_overview.is_open();
-                win.tab_overview.set_open(!open);
-            }
-        });
-        self.window.add_action(&overview);
-
-        let w = Rc::downgrade(self);
-        let set_theme = gio::SimpleAction::new("set-theme", Some(glib::VariantTy::STRING));
-        set_theme.connect_activate(move |_, param| {
-            if let (Some(win), Some(id)) = (w.upgrade(), param.and_then(|v| v.str())) {
-                win.config.borrow_mut().set_theme_id(id.to_string());
-                let _ = win.config.borrow().save();
-                win.apply_theme_and_config();
-            }
-        });
-        self.window.add_action(&set_theme);
-
-        let w = Rc::downgrade(self);
-        let zoom_in = gio::SimpleAction::new("zoom-in", None);
-        zoom_in.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                {
-                    let mut cfg = win.config.borrow_mut();
-                    cfg.font_size = (cfg.font_size + 1.0).min(48.0);
-                    let _ = cfg.save();
-                }
-                win.apply_theme_and_config();
-            }
-        });
-        self.window.add_action(&zoom_in);
-
-        let w = Rc::downgrade(self);
-        let zoom_out = gio::SimpleAction::new("zoom-out", None);
-        zoom_out.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                {
-                    let mut cfg = win.config.borrow_mut();
-                    cfg.font_size = (cfg.font_size - 1.0).max(6.0);
-                    let _ = cfg.save();
-                }
-                win.apply_theme_and_config();
-            }
-        });
-        self.window.add_action(&zoom_out);
-
-        let w = Rc::downgrade(self);
-        let zoom_reset = gio::SimpleAction::new("zoom-reset", None);
-        zoom_reset.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                {
-                    let mut cfg = win.config.borrow_mut();
-                    cfg.font_size = Config::default().font_size;
-                    let _ = cfg.save();
-                }
-                win.apply_theme_and_config();
-            }
-        });
-        self.window.add_action(&zoom_reset);
-
-        let w = Rc::downgrade(self);
-        let prefs = gio::SimpleAction::new("preferences", None);
-        prefs.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                let win_weak = Rc::downgrade(&win);
-                show_preferences(
-                    &win.window,
-                    win.config.clone(),
-                    Rc::new(move || {
-                        if let Some(w) = win_weak.upgrade() {
-                            w.apply_theme_and_config();
-                        }
-                    }),
-                );
-            }
-        });
-        self.window.add_action(&prefs);
-
-        let w = Rc::downgrade(self);
-        let cmd_palette = gio::SimpleAction::new("command-palette", None);
-        cmd_palette.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                let win_weak = Rc::downgrade(&win);
-                show_command_palette(
-                    &win.window,
-                    win.config.clone(),
-                    Rc::new(move || {
-                        if let Some(w) = win_weak.upgrade() {
-                            w.apply_theme_and_config();
-                        }
-                    }),
-                );
-            }
-        });
-        self.window.add_action(&cmd_palette);
-
-        let w = Rc::downgrade(self);
-        let shortcuts = gio::SimpleAction::new("shortcuts", None);
-        shortcuts.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                show_shortcuts_dialog(&win.window);
-            }
-        });
-        self.window.add_action(&shortcuts);
-
-        let w = Rc::downgrade(self);
-        let save_sb = gio::SimpleAction::new("save-scrollback", None);
-        save_sb.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                let Some(term) = win.active_terminal() else {
-                    return;
-                };
-                let text = term.session.dump_scrollback_text();
-                let dlg = gtk4::FileDialog::builder()
-                    .title("Save Terminal Scrollback")
-                    .initial_name("lterm-session.log")
-                    .build();
-                dlg.save(Some(&win.window), None::<&gio::Cancellable>, move |res| {
-                    if let Ok(file) = res {
-                        if let Some(path) = file.path() {
-                            let _ = std::fs::write(path, text.as_bytes());
-                        }
+            tabs.iter_mut()
+                .filter_map(|t| {
+                    let pane = t.pane()?.clone();
+                    let session = &pane.view.session;
+                    let agent = session.foreground_pid().and_then(agents::detect);
+                    if t.agent.is_some() && agent.is_none() && t.id != selected {
+                        t.done = true;
                     }
-                });
-            }
-        });
-        self.window.add_action(&save_sb);
-
-        let w = Rc::downgrade(self);
-        let about = gio::SimpleAction::new("about", None);
-        about.connect_activate(move |_, _| {
-            if let Some(win) = w.upgrade() {
-                let dialog = adw::AboutDialog::builder()
-                    .application_name("LTerm")
-                    .application_icon("utilities-terminal")
-                    .version(env!("CARGO_PKG_VERSION"))
-                    .developer_name("Laghert")
-                    .comments("GPU-accelerated Libadwaita terminal emulator in Rust\nAlso invokable as crystal-term")
-                    .website("https://github.com/laghert/LTerm")
-                    .build();
-                dialog.present(Some(&win.window));
-            }
-        });
-        self.window.add_action(&about);
-    }
-
-    fn setup_tab_signals(self: &Rc<Self>) {
-        let w = Rc::downgrade(self);
-        self.tab_view.connect_selected_page_notify(move |tv| {
-            if let Some(win) = w.upgrade() {
-                if let Some(page) = tv.selected_page() {
-                    win.window.set_title(Some(&page.title()));
-                    if let Some(term) = win.active_terminal() {
-                        term.focus();
-                    }
-                }
-            }
-        });
-
-        let w = Rc::downgrade(self);
-        self.tab_view.connect_close_page(move |tv, page| {
-            let Some(win) = w.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            let name = page.child().widget_name();
-            let id: Option<u32> = name.strip_prefix("tab-").and_then(|s| s.parse().ok());
-
-            let has_running = id
-                .and_then(|i| {
-                    win.tabs
-                        .borrow()
-                        .get(&i)
-                        .map(|t| t.panes.values().any(|p| p.session.has_foreground_process()))
+                    t.agent = agent;
+                    let (summary, failed) = pane.summary();
+                    let quiet = Instant::now().duration_since(pane.view.last_output.get()) > Duration::from_secs(3);
+                    let status = match agent {
+                        Some(_) if pane.view.attention.get() || quiet => Status::Waiting,
+                        Some(_) => Status::Working,
+                        None if t.done => Status::Done,
+                        None if failed => Status::Error,
+                        None if session.has_foreground_process() => Status::Working,
+                        None => Status::None,
+                    };
+                    let dir = pane.cwd();
+                    let dir_name = dir.file_name().map_or_else(|| input::short_path(&dir), |n| n.to_string_lossy().into_owned());
+                    let subtitle = match (agent, status) {
+                        (Some(_), Status::Waiting) => format!("{dir_name} · czeka na Ciebie"),
+                        (Some(_), _) => format!("{dir_name} · pracuje…"),
+                        _ => summary,
+                    };
+                    Some(sidebar::Item {
+                        id: t.id,
+                        title: agent.map_or(dir_name, str::to_string),
+                        subtitle,
+                        agent: agent.is_some(),
+                        status,
+                        selected: t.id == selected,
+                    })
                 })
-                .unwrap_or(false);
-
-            if win.config.borrow().confirm_close_running && has_running {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Close Terminal?")
-                    .body("A process is still running in this tab. Closing it will terminate the process.")
-                    .build();
-                dialog.add_response("cancel", "Cancel");
-                dialog.add_response("close", "Close");
-                dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
-                dialog.set_default_response(Some("cancel"));
-                dialog.set_close_response("cancel");
-
-                let tv_clone = tv.clone();
-                let page_clone = page.clone();
-                let tabs_clone = win.tabs.clone();
-                let win_clone = win.window.clone();
-                dialog.choose(Some(&win.window), None::<&gio::Cancellable>, move |resp| {
-                    let confirm = resp == "close";
-                    if confirm {
-                        if let Some(i) = id {
-                            tabs_clone.borrow_mut().remove(&i);
-                        }
-                    }
-                    tv_clone.close_page_finish(&page_clone, confirm);
-                    if confirm && tv_clone.n_pages() == 0 {
-                        win_clone.close();
+                .collect()
+        };
+        if let Some(p) = self.active_pane() {
+            self.header_title.set_label(&input::short_path(&p.cwd()));
+        }
+        if let Some(t) = items.iter().find(|i| i.selected) {
+            self.window.set_title(Some(&format!("{} — LTerm", t.title)));
+        }
+        if *self.shown.borrow() == items {
+            return;
+        }
+        let (w1, w2) = (Rc::downgrade(self), Rc::downgrade(self));
+        let cb = Rc::new(sidebar::Callbacks {
+            // Po powrocie z obsługi kliknięcia: lista zaraz się przebuduje.
+            select: Box::new(move |id| {
+                let w = w1.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(w) = w.upgrade() {
+                        w.select(id);
                     }
                 });
-                return glib::Propagation::Stop;
-            }
-
-            if let Some(i) = id {
-                win.tabs.borrow_mut().remove(&i);
-            }
-            tv.close_page_finish(page, true);
-            if tv.n_pages() == 0 {
-                win.window.close();
-            }
-            glib::Propagation::Stop
+            }),
+            close: Box::new(move |id| {
+                let w = w2.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(w) = w.upgrade() {
+                        w.request_close(id);
+                    }
+                });
+            }),
         });
-
-        let w = Rc::downgrade(self);
-        self.tab_overview.connect_create_tab(move |_| {
-            let win = w.upgrade().expect("Window alive");
-            win.add_tab(None, None);
-            win.tab_view.selected_page().expect("Page created")
-        });
+        sidebar::fill(&self.tab_list, &items, &cb);
+        *self.shown.borrow_mut() = items;
     }
 
-    fn setup_search_signals(
-        self: &Rc<Self>,
-        prev_btn: &gtk4::Button,
-        next_btn: &gtk4::Button,
-        count_label: &gtk4::Label,
-    ) {
-        let update_label = |label: &gtk4::Label, query: &str, res: Option<(usize, usize)>| {
-            if query.is_empty() {
-                label.set_label("");
-            } else if let Some((idx, total)) = res {
-                label.set_label(&format!("{idx} / {total}"));
-            } else {
-                label.set_label("0 / 0");
+    fn apply(&self) {
+        let cfg = self.config.borrow().clone();
+        self.css.load_from_string(&style::css(&cfg));
+        if let Some(s) = gtk4::Settings::default() {
+            s.set_property("gtk-application-prefer-dark-theme", cfg.active_theme().is_dark);
+        }
+        let panes: Vec<Rc<Pane>> = self.tabs.borrow().iter().flat_map(|t| t.panes.iter().map(|p| p.1.clone())).collect();
+        for p in panes {
+            p.view.apply_config();
+        }
+    }
+
+    fn change_config(&self, f: impl FnOnce(&mut Config)) {
+        {
+            let mut cfg = self.config.borrow_mut();
+            f(&mut cfg);
+            let _ = cfg.save();
+        }
+        self.apply();
+    }
+
+    fn toggle_sidebar(&self) {
+        let show = !self.sidebar.is_visible();
+        self.sidebar.set_visible(show);
+        self.header_controls.set_visible(!show);
+    }
+
+    fn setup_search(self: &Rc<Self>) {
+        let run = {
+            let w = Rc::downgrade(self);
+            move |forward: bool, step: bool| {
+                let Some(w) = w.upgrade() else { return };
+                let Some(p) = w.active_pane() else { return };
+                let q = w.search_entry.text();
+                let text = if p.showing_blocks() {
+                    let n = p.filter(&q);
+                    if q.is_empty() { String::new() } else { format!("bloki: {n}") }
+                } else {
+                    match p.view.search_and_highlight(&q, forward, step) {
+                        Some((i, n)) => format!("{i} / {n}"),
+                        None if q.is_empty() => String::new(),
+                        None => "brak".into(),
+                    }
+                };
+                w.search_count.set_label(&text);
             }
         };
-
+        let r = run.clone();
+        self.search_entry.connect_search_changed(move |_| r(true, false));
+        let r = run.clone();
+        self.search_entry.connect_activate(move |_| r(true, true));
+        self.search_entry.connect_previous_match(move |_| run(false, true));
         let w = Rc::downgrade(self);
-        let label_c = count_label.clone();
-        self.search_entry.connect_search_changed(move |entry| {
-            if let Some(win) = w.upgrade() {
-                let q = entry.text();
-                if let Some(term) = win.active_terminal() {
-                    let res = term.search_and_highlight(&q, true, false);
-                    update_label(&label_c, &q, res);
-                }
-            }
-        });
-
-        let w = Rc::downgrade(self);
-        let entry_c = self.search_entry.clone();
-        let label_c = count_label.clone();
-        next_btn.connect_clicked(move |_| {
-            if let Some(win) = w.upgrade() {
-                let q = entry_c.text();
-                if let Some(term) = win.active_terminal() {
-                    let res = term.search_and_highlight(&q, true, true);
-                    update_label(&label_c, &q, res);
-                }
-            }
-        });
-
-        let w = Rc::downgrade(self);
-        let entry_c = self.search_entry.clone();
-        let label_c = count_label.clone();
-        prev_btn.connect_clicked(move |_| {
-            if let Some(win) = w.upgrade() {
-                let q = entry_c.text();
-                if let Some(term) = win.active_terminal() {
-                    let res = term.search_and_highlight(&q, false, true);
-                    update_label(&label_c, &q, res);
-                }
-            }
-        });
-
-        // Handle Enter (next match) and Shift+Enter (previous match) in search entry
-        let search_key = gtk4::EventControllerKey::new();
-        let w = Rc::downgrade(self);
-        let entry_c = self.search_entry.clone();
-        let label_c = count_label.clone();
-        search_key.connect_key_pressed(move |_, keyval, _, state| {
-            if matches!(keyval, gdk::Key::Return | gdk::Key::KP_Enter) {
-                let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-                if let Some(win) = w.upgrade() {
-                    let q = entry_c.text();
-                    if let Some(term) = win.active_terminal() {
-                        let res = term.search_and_highlight(&q, !shift, true);
-                        update_label(&label_c, &q, res);
-                    }
-                }
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        self.search_entry.add_controller(search_key);
-
-        let w = Rc::downgrade(self);
-        let label_c = count_label.clone();
-        self.search_bar.connect_search_mode_enabled_notify(move |bar| {
-            if !bar.is_search_mode() {
-                label_c.set_label("");
-                if let Some(win) = w.upgrade() {
-                    if let Some(term) = win.active_terminal() {
-                        term.clear_search();
-                        term.focus();
-                    }
-                }
+        self.search_entry.connect_stop_search(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.toggle_search();
             }
         });
     }
 
-    fn setup_shortcuts(self: &Rc<Self>) {
-        let ctrl = gtk4::EventControllerKey::new();
-        ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let w = Rc::downgrade(self);
-
-        ctrl.connect_key_pressed(move |_, keyval, _, state| {
-            let Some(win) = w.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            let ctrl_down = state.contains(gdk::ModifierType::CONTROL_MASK);
-            let shift_down = state.contains(gdk::ModifierType::SHIFT_MASK);
-            let alt_down = state.contains(gdk::ModifierType::ALT_MASK);
-
-            if keyval == gdk::Key::F11 {
-                if win.window.is_fullscreen() {
-                    win.window.unfullscreen();
-                } else {
-                    win.window.fullscreen();
-                }
-                return glib::Propagation::Stop;
+    fn toggle_search(&self) {
+        let open = !self.search.reveals_child();
+        self.search.set_reveal_child(open);
+        if open {
+            self.search_entry.grab_focus();
+        } else {
+            self.search_entry.set_text("");
+            self.search_count.set_label("");
+            if let Some(p) = self.active_pane() {
+                p.filter("");
+                p.view.clear_search();
+                p.focus();
             }
+        }
+    }
 
-            if ctrl_down && shift_down {
-                match keyval {
-                    gdk::Key::T | gdk::Key::t => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.new-tab", None).ok();
-                        return glib::Propagation::Stop;
+    fn open_palette(self: &Rc<Self>) {
+        let mut entries = Vec::new();
+        for &(title, keys, action) in ACTIONS {
+            if action == "command-palette" {
+                continue;
+            }
+            let hint = keys.first().map_or_else(String::new, |k| {
+                k.replace("<Ctrl>", "Ctrl+").replace("<Shift>", "Shift+").replace("comma", ",")
+            });
+            let w = Rc::downgrade(self);
+            entries.push(palette::Entry {
+                title: title.to_string(),
+                hint,
+                run: Rc::new(move || {
+                    if let Some(w) = w.upgrade() {
+                        let _ = WidgetExt::activate_action(&w.window, &format!("win.{action}"), None);
                     }
-                    gdk::Key::D | gdk::Key::d => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.split-horizontal", None).ok();
-                        return glib::Propagation::Stop;
+                }),
+            });
+        }
+        for item in self.shown.borrow().iter() {
+            let (w, id) = (Rc::downgrade(self), item.id);
+            entries.push(palette::Entry {
+                title: format!("Karta: {} — {}", item.title, item.subtitle),
+                hint: String::new(),
+                run: Rc::new(move || {
+                    if let Some(w) = w.upgrade() {
+                        w.select(id);
                     }
-                    gdk::Key::E | gdk::Key::e => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.split-vertical", None).ok();
-                        return glib::Propagation::Stop;
+                }),
+            });
+        }
+        for (i, profile) in self.config.borrow().profiles.iter().enumerate().skip(1) {
+            let (w, profile) = (Rc::downgrade(self), profile.clone());
+            entries.push(palette::Entry {
+                title: format!("Nowa karta z profilem: {}", profile.name),
+                hint: format!("profil {}", i + 1),
+                run: Rc::new(move || {
+                    let Some(w) = w.upgrade() else { return };
+                    let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+                    let cmd = some(&profile.shell).map(|shell| {
+                        let mut v = vec![shell];
+                        v.extend(profile.command.split_whitespace().map(str::to_string));
+                        v
+                    });
+                    w.add_tab_with_theme(some(&profile.working_dir).map(PathBuf::from), cmd, some(&profile.theme_id));
+                }),
+            });
+        }
+        for theme in Theme::all_themes() {
+            let (w, id) = (Rc::downgrade(self), theme.id.clone());
+            entries.push(palette::Entry {
+                title: format!("Motyw: {}", theme.name),
+                hint: String::new(),
+                run: Rc::new(move || {
+                    if let Some(w) = w.upgrade() {
+                        w.change_config(|c| c.set_theme_id(id.clone()));
                     }
-                    gdk::Key::X | gdk::Key::x => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.close-pane", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::O | gdk::Key::o => {
-                        win.cycle_pane(true);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::W | gdk::Key::w => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.close-tab", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::N | gdk::Key::n => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.new-window", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::F | gdk::Key::f => {
-                        let active = win.search_bar.is_search_mode();
-                        win.search_bar.set_search_mode(!active);
-                        if !active {
-                            win.search_entry.grab_focus();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::P | gdk::Key::p => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.command-palette", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::S | gdk::Key::s => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.save-scrollback", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::question => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.shortcuts", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
+                }),
+            });
+        }
+        palette::show(&self.sheets, entries);
+    }
+
+    fn run_action(self: &Rc<Self>, name: &str) {
+        match name {
+            "new-tab" => self.add_tab(None, None),
+            "close-tab" => self.request_close(self.selected.get()),
+            "new-window" => {
+                let cwd = self.active_pane().map(|p| p.cwd());
+                let opts = LaunchOptions { working_dir: cwd, command: None, title: None, dropdown: false };
+                LTermWindow::new(&self.app, self.config.clone(), opts).window.present();
+            }
+            "split-horizontal" => self.split(gtk4::Orientation::Horizontal),
+            "split-vertical" => self.split(gtk4::Orientation::Vertical),
+            "close-pane" => {
+                let id = self.selected.get();
+                let pane = self.tabs.borrow().iter().find(|t| t.id == id).map(|t| (t.panes.len(), t.active));
+                match pane {
+                    Some((1, _)) => self.request_close(id),
+                    Some((_, p)) => self.close_pane(id, p),
+                    None => {}
                 }
             }
-
-            if ctrl_down && !shift_down && !alt_down {
-                match keyval {
-                    gdk::Key::comma => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.preferences", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.zoom-in", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::minus | gdk::Key::KP_Subtract => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.zoom-out", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_0 | gdk::Key::KP_0 => {
-                        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.zoom-reset", None).ok();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Tab => {
-                        win.tab_view.select_next_page();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-
-            if ctrl_down && shift_down && (keyval == gdk::Key::ISO_Left_Tab || keyval == gdk::Key::Tab) {
-                win.tab_view.select_previous_page();
-                return glib::Propagation::Stop;
-            }
-
-            if alt_down && !ctrl_down {
-                match keyval {
-                    gdk::Key::Left => {
-                        win.focus_pane_direction(-1.0, 0.0);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Right => {
-                        win.focus_pane_direction(1.0, 0.0);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Up => {
-                        win.focus_pane_direction(0.0, -1.0);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Down => {
-                        win.focus_pane_direction(0.0, 1.0);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-                let idx = match keyval {
-                    gdk::Key::_1 => Some(0),
-                    gdk::Key::_2 => Some(1),
-                    gdk::Key::_3 => Some(2),
-                    gdk::Key::_4 => Some(3),
-                    gdk::Key::_5 => Some(4),
-                    gdk::Key::_6 => Some(5),
-                    gdk::Key::_7 => Some(6),
-                    gdk::Key::_8 => Some(7),
-                    gdk::Key::_9 => Some(8),
-                    _ => None,
+            "cycle-pane" => {
+                let next = {
+                    let tabs = self.tabs.borrow();
+                    tabs.iter().find(|t| t.id == self.selected.get()).and_then(|t| {
+                        let i = t.panes.iter().position(|p| p.0 == t.active)?;
+                        Some(t.panes[(i + 1) % t.panes.len()].clone())
+                    })
                 };
-                if let Some(i) = idx {
-                    if i < win.tab_view.n_pages() {
-                        let page = win.tab_view.nth_page(i);
-                        win.tab_view.set_selected_page(&page);
-                        return glib::Propagation::Stop;
+                if let Some((id, pane)) = next {
+                    if let Some(t) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == self.selected.get()) {
+                        t.active = id;
                     }
+                    pane.focus();
                 }
             }
+            "next-tab" => self.step_tab(1),
+            "prev-tab" => self.step_tab(-1),
+            "toggle-sidebar" => self.toggle_sidebar(),
+            "search" => self.toggle_search(),
+            "clear-blocks" => {
+                if let Some(p) = self.active_pane() {
+                    p.clear_blocks();
+                }
+            }
+            "save-scrollback" => {
+                let Some(p) = self.active_pane() else { return };
+                let text = p.view.session.dump_scrollback_text();
+                let dialog = gtk4::FileDialog::builder().title("Zapisz historię terminala").initial_name("lterm.log").build();
+                dialog.save(Some(&self.window), None::<&gio::Cancellable>, move |res| {
+                    if let Some(path) = res.ok().and_then(|f| f.path()) {
+                        if let Err(e) = std::fs::write(&path, text.as_bytes()) {
+                            log::error!("Nie zapisano {}: {e}", path.display());
+                        }
+                    }
+                });
+            }
+            "command-palette" => self.open_palette(),
+            "preferences" => {
+                let w = Rc::downgrade(self);
+                preferences::show(&self.sheets, self.config.clone(), Rc::new(move || {
+                    if let Some(w) = w.upgrade() {
+                        w.apply();
+                    }
+                }));
+            }
+            "zoom-in" => self.change_config(|c| c.font_size = (c.font_size + 1.0).min(48.0)),
+            "zoom-out" => self.change_config(|c| c.font_size = (c.font_size - 1.0).max(6.0)),
+            "zoom-reset" => self.change_config(|c| c.font_size = Config::default().font_size),
+            "fullscreen" => self.window.set_fullscreened(!self.window.is_fullscreen()),
+            _ => {}
+        }
+    }
 
+    fn setup_actions(self: &Rc<Self>) {
+        let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        for &(_, keys, name) in ACTIONS {
+            let action = gio::SimpleAction::new(name, None);
+            let w = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(w) = w.upgrade() {
+                    w.run_action(name);
+                }
+            });
+            self.window.add_action(&action);
+            for key in keys {
+                shortcuts.add_shortcut(gtk4::Shortcut::new(
+                    gtk4::ShortcutTrigger::parse_string(key),
+                    Some(gtk4::NamedAction::new(&format!("win.{name}"))),
+                ));
+            }
+        }
+        self.window.add_controller(shortcuts);
+
+        // Alt+1..9 skacze do karty, Alt+strzałki między okienkami.
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let w = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(w) = w.upgrade() else { return glib::Propagation::Proceed };
+            if !mods.contains(gdk::ModifierType::ALT_MASK) || mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(d) = key.to_unicode().and_then(|c| c.to_digit(10)).filter(|&d| d > 0) {
+                let id = w.shown.borrow().get(d as usize - 1).map(|i| i.id);
+                if let Some(id) = id {
+                    w.select(id);
+                    return glib::Propagation::Stop;
+                }
+            }
+            let many = w.tabs.borrow().iter().any(|t| t.id == w.selected.get() && t.panes.len() > 1);
+            if many && matches!(key, gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down) {
+                w.run_action("cycle-pane");
+                return glib::Propagation::Stop;
+            }
             glib::Propagation::Proceed
         });
-
-        self.window.add_controller(ctrl);
+        self.window.add_controller(keys);
     }
 }

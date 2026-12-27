@@ -1,8 +1,8 @@
 [package]
 name = "lterm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "GPU-accelerated libadwaita terminal emulator in Rust (also invokable as crystal-term)"
+description = "GPU-accelerated terminal with command blocks, built on Calcite (also invokable as crystal-term)"
 authors = ["Laghert"]
 default-run = "lterm"
 
@@ -19,8 +19,11 @@ name = "crystal-term"
 path = "src/bin/crystal-term.rs"
 
 [dependencies]
-gtk4 = { version = "0.11", features = ["v4_16"] }
-libadwaita = { version = "0.9", features = ["v1_6"] }
+gtk4 = { version = "0.11", features = ["v4_22"] }
+# Wspólne klocki CrystalDE (repozytorium prywatne obok tego).
+calcite = { path = "../CrystalDE/crates/calcite" }
+crystal-physics = { path = "../CrystalDE/crates/crystal-physics" }
+polling = "3"
 alacritty_terminal = "0.26"
 cosmic-text = "0.19"
 glow = "0.18"

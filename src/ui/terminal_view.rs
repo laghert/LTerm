@@ -13,6 +13,7 @@ use gtk4::prelude::*;
 
 use crate::config::Config;
 use crate::renderer::GpuRenderer;
+use crate::terminal::osc::ShellEvent;
 use crate::terminal::{TerminalEvent, TerminalSession};
 use crate::themes::Theme;
 
@@ -50,6 +51,11 @@ pub struct TerminalView {
     on_bell: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_command_done: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_focused: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+    on_shell: Rc<RefCell<Option<Box<dyn Fn(ShellEvent)>>>>,
+    /// Kiedy terminal ostatnio coś wypisał (status agenta).
+    pub last_output: Rc<Cell<std::time::Instant>>,
+    /// Dzwonek od ostatniego wejścia do karty.
+    pub attention: Rc<Cell<bool>>,
 }
 
 impl TerminalView {
@@ -173,6 +179,9 @@ impl TerminalView {
             on_bell: Rc::new(RefCell::new(None)),
             on_command_done: Rc::new(RefCell::new(None)),
             on_focused: Rc::new(RefCell::new(None)),
+            on_shell: Rc::new(RefCell::new(None)),
+            last_output: Rc::new(Cell::new(std::time::Instant::now())),
+            attention: Rc::new(Cell::new(false)),
         };
 
         view.setup_gl(scroll_adj, scrollbar, scroll_guard, last_sb_state);
@@ -187,6 +196,14 @@ impl TerminalView {
 
     pub fn set_on_command_done<F: Fn() + 'static>(&self, cb: F) {
         *self.on_command_done.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_on_shell<F: Fn(ShellEvent) + 'static>(&self, cb: F) {
+        *self.on_shell.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.active_theme.borrow().clone()
     }
 
     pub fn set_on_focused<F: Fn() + 'static>(&self, cb: F) {
@@ -599,6 +616,9 @@ impl TerminalView {
         let config_ref = self.config.clone();
         let alive_ref = self.alive.clone();
         let view_for_bell = self.clone();
+        let on_shell = self.on_shell.clone();
+        let last_output = self.last_output.clone();
+        let attention = self.attention.clone();
 
         glib::MainContext::default().spawn_local(async move {
             use futures_util::StreamExt;
@@ -613,7 +633,13 @@ impl TerminalView {
                 let mut need_render = false;
                 for ev in batch {
                     match ev {
+                        TerminalEvent::Shell(ev) => {
+                            if let Some(cb) = on_shell.borrow().as_ref() {
+                                cb(ev);
+                            }
+                        }
                         TerminalEvent::Wakeup => {
+                            last_output.set(std::time::Instant::now());
                             need_render = true;
                         }
                         TerminalEvent::Title(title) => {
@@ -627,6 +653,7 @@ impl TerminalView {
                             }
                         }
                         TerminalEvent::Bell => {
+                            attention.set(true);
                             if config_ref.borrow().visual_bell {
                                 bell_flash.set(1.0);
                                 view_for_bell.start_bell_timer();
@@ -1330,15 +1357,15 @@ impl TerminalView {
 
     fn setup_context_menu(&self) {
         let menu = gtk4::gio::Menu::new();
-        menu.append(Some("Copy"), Some("term.copy"));
-        menu.append(Some("Paste"), Some("term.paste"));
-        menu.append(Some("Select All"), Some("term.select-all"));
+        menu.append(Some("Kopiuj"), Some("term.copy"));
+        menu.append(Some("Wklej"), Some("term.paste"));
+        menu.append(Some("Zaznacz wszystko"), Some("term.select-all"));
 
         let extra = gtk4::gio::Menu::new();
-        extra.append(Some("Split Right"), Some("win.split-horizontal"));
-        extra.append(Some("Split Down"), Some("win.split-vertical"));
-        extra.append(Some("New Tab"), Some("win.new-tab"));
-        extra.append(Some("Preferences"), Some("win.preferences"));
+        extra.append(Some("Podziel w prawo"), Some("win.split-horizontal"));
+        extra.append(Some("Podziel w dół"), Some("win.split-vertical"));
+        extra.append(Some("Nowa karta"), Some("win.new-tab"));
+        extra.append(Some("Ustawienia"), Some("win.preferences"));
         menu.append_section(None, &extra);
 
         let popover = gtk4::PopoverMenu::from_model(Some(&menu));
