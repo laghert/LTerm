@@ -56,6 +56,8 @@ pub struct Config {
     pub visual_bell: bool,
     pub notify_command_done: bool,
     pub confirm_close_running: bool,
+    /// Przyciski zgody dla Claude Code w pasku kart.
+    pub claude_buttons: bool,
     pub restore_session: bool,
     pub tint_window_with_theme: bool,
     pub compact_headerbar: bool,
@@ -97,6 +99,7 @@ impl Default for Config {
             visual_bell: true,
             notify_command_done: true,
             confirm_close_running: true,
+            claude_buttons: true,
             restore_session: false,
             tint_window_with_theme: true,
             compact_headerbar: false,
