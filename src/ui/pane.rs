@@ -8,12 +8,17 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib, pango};
 
+use crate::extras;
 use crate::input::{self, History};
 use crate::terminal::capture;
 use crate::terminal::osc::ShellEvent;
 use crate::ui::terminal_view::TerminalView;
 
 const MAX_BLOCKS: usize = 100;
+/// Dłuższe wyjście zaczyna zwinięte.
+const FOLD_LINES: usize = 40;
+/// Tyle bloków z okienka trafia do zapisanej sesji.
+const SAVED_BLOCKS: usize = 30;
 /// Tyle czeka karta, zanim pokaże żywy terminal; szybkie polecenia nie migają.
 const LIVE_DELAY: Duration = Duration::from_millis(150);
 
@@ -26,6 +31,17 @@ struct Running {
 struct BlockEntry {
     widget: gtk4::Box,
     text: String,
+    data: extras::Block,
+}
+
+/// Czego okienko chce od okna.
+pub enum Request {
+    AskAgent(PathBuf, String),
+    Confirm { question: String, detail: String, yes: Box<dyn Fn()> },
+    SaveSnippet(String),
+    Open(String, PathBuf),
+    /// Długie polecenie właśnie się skończyło.
+    Finished { cmd: String, exit: i32, took: Duration },
 }
 
 struct State {
@@ -44,6 +60,9 @@ pub struct Pane {
     state: RefCell<State>,
     scroller: gtk4::ScrolledWindow,
     list: gtk4::Box,
+    pins: gtk4::Box,
+    pins_scroll: gtk4::ScrolledWindow,
+    ssh: gtk4::Label,
     bottom: gtk4::Stack,
     entry: gtk4::Entry,
     ghost: gtk4::Label,
@@ -51,7 +70,7 @@ pub struct Pane {
     branch_chip: gtk4::Label,
     running_label: gtk4::Label,
     serial: Cell<u64>,
-    on_ask_agent: RefCell<Option<Box<dyn Fn(PathBuf, String)>>>,
+    on_request: RefCell<Option<Box<dyn Fn(Request)>>>,
 }
 
 fn label(text: &str, classes: &[&str]) -> gtk4::Label {
@@ -140,10 +159,24 @@ impl Pane {
         bottom.set_visible_child_name("running");
         bottom.set_visible(view.session.integrated);
 
+        let pins = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let pins_scroll = gtk4::ScrolledWindow::builder()
+            .child(&pins)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(220)
+            .css_classes(["lt-blocks", "lt-pins"])
+            .visible(false)
+            .build();
+        let ssh = label("", &["lt-ssh"]);
+        ssh.set_visible(false);
+
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.add_css_class("lt-pane");
         root.set_hexpand(true);
         root.set_vexpand(true);
+        root.append(&ssh);
+        root.append(&pins_scroll);
         root.append(&overlay);
         root.append(&bottom);
 
@@ -161,6 +194,9 @@ impl Pane {
             }),
             scroller,
             list,
+            pins,
+            pins_scroll,
+            ssh,
             bottom,
             entry,
             ghost,
@@ -168,7 +204,7 @@ impl Pane {
             branch_chip,
             running_label,
             serial: Cell::new(0),
-            on_ask_agent: RefCell::new(None),
+            on_request: RefCell::new(None),
         });
 
         let w = Rc::downgrade(&pane);
@@ -195,8 +231,58 @@ impl Pane {
         pane
     }
 
-    pub fn set_on_ask_agent(&self, f: impl Fn(PathBuf, String) + 'static) {
-        *self.on_ask_agent.borrow_mut() = Some(Box::new(f));
+    pub fn set_on_request(&self, f: impl Fn(Request) + 'static) {
+        *self.on_request.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn request(&self, r: Request) {
+        if let Some(f) = self.on_request.borrow().as_ref() {
+            f(r);
+        }
+    }
+
+    /// Wpisuje tekst do pola poleceń, bez uruchamiania.
+    pub fn insert(&self, text: &str) {
+        if self.idle() {
+            self.set_text(text);
+            self.entry.grab_focus_without_selecting();
+        } else {
+            self.view.session.write_bytes(text.replace(['\n', '\r'], " ").as_bytes());
+            self.view.focus();
+        }
+    }
+
+    /// Pasek nad okienkiem, gdy działa w nim `ssh`.
+    pub fn show_ssh(&self, host: Option<(&str, &str)>) {
+        match host {
+            Some((host, color)) => {
+                self.ssh.set_markup(&format!(
+                    "<span background='{}' foreground='#101014' weight='bold'>  SSH: {}  </span>",
+                    glib::markup_escape_text(color),
+                    glib::markup_escape_text(host)
+                ));
+                self.ssh.set_visible(true);
+            }
+            None => self.ssh.set_visible(false),
+        }
+    }
+
+    /// Bloki do zapisania w sesji: przypięte i ostatnie.
+    pub fn saved_blocks(&self) -> Vec<extras::Block> {
+        let st = self.state.borrow();
+        let skip = st.blocks.len().saturating_sub(SAVED_BLOCKS);
+        st.blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| *i >= skip || b.data.pinned)
+            .map(|(_, b)| b.data.clone())
+            .collect()
+    }
+
+    pub fn restore_blocks(self: &Rc<Self>, blocks: Vec<extras::Block>) {
+        for data in blocks {
+            self.push_block(data);
+        }
     }
 
     pub fn cwd(&self) -> PathBuf {
@@ -242,6 +328,7 @@ impl Pane {
     fn show_live(&self) {
         let had = self.has_focus();
         self.scroller.set_visible(false);
+        self.pins_scroll.set_visible(false);
         self.bottom.set_visible_child_name("running");
         if had {
             self.view.focus();
@@ -251,6 +338,7 @@ impl Pane {
     fn show_idle(&self) {
         let had = self.has_focus();
         self.scroller.set_visible(true);
+        self.pins_scroll.set_visible(self.pins.first_child().is_some());
         self.bottom.set_visible_child_name("input");
         let cwd = self.cwd();
         self.cwd_chip.set_label(&input::short_path(&cwd));
@@ -313,6 +401,28 @@ impl Pane {
         }
     }
 
+    /// Jak `submit`, ale o groźne polecenie najpierw pyta.
+    fn submit_checked(self: &Rc<Self>, cmd: &str) {
+        let reason = extras::dangerous(cmd)
+            .or_else(|| cmd.trim().contains('\n').then_some("to kilka poleceń naraz"));
+        let Some(reason) = reason else {
+            self.set_text("");
+            self.submit(cmd);
+            return;
+        };
+        let (w, owned) = (Rc::downgrade(self), cmd.to_string());
+        self.request(Request::Confirm {
+            question: format!("Uruchomić? To polecenie {reason}."),
+            detail: cmd.to_string(),
+            yes: Box::new(move || {
+                if let Some(p) = w.upgrade() {
+                    p.set_text("");
+                    p.submit(&owned);
+                }
+            }),
+        });
+    }
+
     pub fn submit(self: &Rc<Self>, cmd: &str) {
         if cmd.trim() == "clear" {
             self.clear_blocks();
@@ -364,83 +474,77 @@ impl Pane {
         let theme = self.view.theme();
         let out = capture::render(output, self.view.session.columns(), &theme);
         let failed = exit != 0;
-
-        let block = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        block.add_css_class("lt-block");
-        if failed {
-            block.add_css_class("lt-failed");
-        }
+        let took = r.since.elapsed();
+        let branch = input::git_branch(&r.cwd);
 
         let mut meta = input::short_path(&r.cwd);
-        if let Some(b) = input::git_branch(&r.cwd) {
+        if let Some(b) = &branch {
             meta.push_str(&format!("  ⎇ {b}"));
         }
-        meta.push_str(&format!("  ·  {}", input::duration(r.since.elapsed())));
+        meta.push_str(&format!("  ·  {}", input::duration(took)));
         if failed {
             meta.push_str(&format!("  ·  kod {exit}"));
         }
         if truncated || out.cut {
             meta.push_str("  ·  pokazana końcówka");
         }
+        extras::append_log(&extras::LogEntry {
+            time: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            cmd: r.cmd.clone(),
+            cwd: r.cwd.display().to_string(),
+            branch: branch.unwrap_or_default(),
+            exit,
+        });
+        if took.as_secs() >= extras::LONG_COMMAND_SECS {
+            self.request(Request::Finished { cmd: r.cmd.clone(), exit, took });
+        }
+        self.push_block(extras::Block {
+            cmd: r.cmd,
+            cwd: r.cwd,
+            meta,
+            plain: out.plain,
+            markup: out.markup,
+            failed,
+            pinned: false,
+        });
+    }
+
+    fn push_block(self: &Rc<Self>, data: extras::Block) {
+        let block = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        block.add_css_class("lt-block");
+        if data.failed {
+            block.add_css_class("lt-failed");
+        }
         let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        let meta_label = label(&meta, &["lt-dim"]);
+        let meta_label = label(&data.meta, &["lt-dim"]);
         meta_label.set_hexpand(true);
         meta_label.set_ellipsize(pango::EllipsizeMode::Middle);
         head.append(&meta_label);
 
-        if failed && crate::agents::installed().is_some() {
+        if data.failed && crate::agents::installed().is_some() {
             let ask = gtk4::Button::builder()
                 .label("✦ Zapytaj agenta")
                 .focus_on_click(false)
                 .css_classes(["lt-button", "lt-ask"])
                 .build();
-            let tail: String = {
-                let lines: Vec<&str> = out.plain.lines().collect();
-                lines[lines.len().saturating_sub(40)..].join("\n")
-            };
+            let lines: Vec<&str> = data.plain.lines().collect();
+            let tail = lines[lines.len().saturating_sub(40)..].join("\n");
             let prompt = format!(
-                "Polecenie `{}` zakończyło się kodem {exit}. Wyjaśnij błąd i zaproponuj poprawkę. Wyjście:\n{tail}",
-                r.cmd
+                "Polecenie `{}` zakończyło się błędem ({}). Wyjaśnij go i zaproponuj poprawkę. Wyjście:\n{tail}",
+                data.cmd, data.meta
             );
-            let cwd = r.cwd.clone();
-            let w = Rc::downgrade(self);
+            let (cwd, w) = (data.cwd.clone(), Rc::downgrade(self));
             ask.connect_clicked(move |_| {
                 if let Some(p) = w.upgrade() {
-                    if let Some(f) = p.on_ask_agent.borrow().as_ref() {
-                        f(cwd.clone(), prompt.clone());
-                    }
+                    p.request(Request::AskAgent(cwd.clone(), prompt.clone()));
                 }
             });
             head.append(&ask);
         }
 
-        let copy_cmd = icon_button("edit-copy-symbolic", "Kopiuj polecenie");
-        let copy_out = icon_button("edit-paste-symbolic", "Kopiuj wyjście");
-        let rerun = icon_button("view-refresh-symbolic", "Uruchom ponownie");
-        for (button, text) in [(&copy_cmd, r.cmd.clone()), (&copy_out, out.plain.clone())] {
-            button.connect_clicked(move |b| b.clipboard().set_text(&text));
-        }
-        let (w, cmd) = (Rc::downgrade(self), r.cmd.clone());
-        rerun.connect_clicked(move |_| {
-            if let Some(p) = w.upgrade() {
-                if p.state.borrow().running.is_none() {
-                    p.submit(&cmd);
-                }
-            }
-        });
-        head.append(&copy_cmd);
-        head.append(&copy_out);
-        head.append(&rerun);
-        block.append(&head);
-
-        if !r.cmd.is_empty() {
-            let c = label(&r.cmd, &["lt-mono", "lt-cmd"]);
-            c.set_wrap(true);
-            c.set_wrap_mode(pango::WrapMode::WordChar);
-            c.set_selectable(true);
-            block.append(&c);
-        }
-        if !out.plain.is_empty() {
+        let output = (!data.plain.is_empty()).then(|| {
             let o = gtk4::Label::builder()
                 .xalign(0.0)
                 .wrap(true)
@@ -448,24 +552,157 @@ impl Pane {
                 .selectable(true)
                 .css_classes(["lt-mono"])
                 .build();
-            o.set_markup(&out.markup);
+            let colored = extras::linkify(&data.markup, &data.cwd);
+            o.set_markup(&colored);
+            let (w, cwd) = (Rc::downgrade(self), data.cwd.clone());
+            o.connect_activate_link(move |_, uri| {
+                if let Some(p) = w.upgrade() {
+                    p.request(Request::Open(uri.to_string(), cwd.clone()));
+                }
+                glib::Propagation::Stop
+            });
+            (o, colored)
+        });
+
+        let toggle = |icon: &str, tip: &str| {
+            gtk4::ToggleButton::builder()
+                .icon_name(icon)
+                .tooltip_text(tip)
+                .focus_on_click(false)
+                .css_classes(["lt-icon"])
+                .build()
+        };
+        let fold = toggle("pan-up-symbolic", "Zwiń wyjście");
+        let find = toggle("edit-find-symbolic", "Filtruj wiersze");
+        let pin = toggle("view-pin-symbolic", "Przypnij na górze");
+        let save = icon_button("document-save-symbolic", "Zapisz jako snippet");
+        let copy_cmd = icon_button("edit-copy-symbolic", "Kopiuj polecenie");
+        let copy_out = icon_button("edit-paste-symbolic", "Kopiuj wyjście");
+        let rerun = icon_button("view-refresh-symbolic", "Uruchom ponownie");
+        for (button, text) in [(&copy_cmd, data.cmd.clone()), (&copy_out, data.plain.clone())] {
+            button.connect_clicked(move |b| b.clipboard().set_text(&text));
+        }
+        let (w, cmd) = (Rc::downgrade(self), data.cmd.clone());
+        rerun.connect_clicked(move |_| {
+            if let Some(p) = w.upgrade() {
+                if p.state.borrow().running.is_none() {
+                    p.submit_checked(&cmd);
+                }
+            }
+        });
+        let (w, cmd) = (Rc::downgrade(self), data.cmd.clone());
+        save.connect_clicked(move |_| {
+            if let Some(p) = w.upgrade() {
+                p.request(Request::SaveSnippet(cmd.clone()));
+            }
+        });
+        if output.is_some() {
+            head.append(&fold);
+            head.append(&find);
+        }
+        for b in [pin.upcast_ref::<gtk4::Widget>(), save.upcast_ref(), copy_cmd.upcast_ref(), copy_out.upcast_ref(), rerun.upcast_ref()] {
+            head.append(b);
+        }
+        block.append(&head);
+
+        if !data.cmd.is_empty() {
+            let c = label(&data.cmd, &["lt-mono", "lt-cmd"]);
+            c.set_wrap(true);
+            c.set_wrap_mode(pango::WrapMode::WordChar);
+            c.set_selectable(true);
+            block.append(&c);
+        }
+        if let Some((o, colored)) = output {
+            let query = gtk4::SearchEntry::builder()
+                .placeholder_text("Pokaż tylko wiersze z…")
+                .visible(false)
+                .build();
+            block.append(&query);
             block.append(&o);
+            let count = data.plain.lines().count();
+            let hidden = label(&format!("Wyjście zwinięte, wierszy: {count}"), &["lt-dim"]);
+            hidden.set_visible(false);
+            block.append(&hidden);
+
+            let (body, note) = (o.clone(), hidden.clone());
+            fold.connect_toggled(move |b| {
+                body.set_visible(!b.is_active());
+                note.set_visible(b.is_active());
+            });
+            fold.set_active(count > FOLD_LINES);
+
+            let (body, plain, fold2) = (o, data.plain.clone(), fold.clone());
+            query.connect_search_changed(move |q| {
+                let q = q.text().to_lowercase();
+                if q.is_empty() {
+                    body.set_markup(&colored);
+                    return;
+                }
+                fold2.set_active(false);
+                let lines: Vec<&str> = plain.lines().filter(|l| l.to_lowercase().contains(&q)).collect();
+                body.set_text(&if lines.is_empty() { "brak pasujących wierszy".to_string() } else { lines.join("\n") });
+            });
+            let q = query.clone();
+            find.connect_toggled(move |b| {
+                q.set_visible(b.is_active());
+                if b.is_active() {
+                    q.grab_focus();
+                } else {
+                    q.set_text("");
+                }
+            });
         }
 
+        let (w, widget) = (Rc::downgrade(self), block.clone());
+        pin.connect_toggled(move |b| {
+            if let Some(p) = w.upgrade() {
+                p.set_pinned(&widget, b.is_active());
+            }
+        });
+
+        let pinned = data.pinned;
         self.list.append(&block);
         calcite::motion::fade_in(&block);
-        let mut st = self.state.borrow_mut();
-        st.blocks.push(BlockEntry { widget: block, text: format!("{}\n{}", r.cmd, out.plain) });
-        if st.blocks.len() > MAX_BLOCKS {
-            let old = st.blocks.remove(0);
-            self.list.remove(&old.widget);
+        {
+            let mut st = self.state.borrow_mut();
+            let text = format!("{}\n{}", data.cmd, data.plain);
+            st.blocks.push(BlockEntry { widget: block, text, data });
+            // przypiętych nie wyrzucamy
+            if st.blocks.len() > MAX_BLOCKS
+                && let Some(i) = st.blocks.iter().position(|b| !b.data.pinned)
+            {
+                let old = st.blocks.remove(i);
+                self.list.remove(&old.widget);
+            }
         }
+        pin.set_active(pinned);
     }
 
-    pub fn clear_blocks(&self) {
-        for b in self.state.borrow_mut().blocks.drain(..) {
-            self.list.remove(&b.widget);
+    fn set_pinned(&self, widget: &gtk4::Box, pinned: bool) {
+        let mut st = self.state.borrow_mut();
+        let Some(i) = st.blocks.iter().position(|b| &b.widget == widget) else { return };
+        st.blocks[i].data.pinned = pinned;
+        if let Some(parent) = widget.parent().and_downcast::<gtk4::Box>() {
+            parent.remove(widget);
         }
+        if pinned {
+            self.pins.append(widget);
+        } else {
+            // wraca na swoje miejsce: za ostatnim wcześniejszym nieprzypiętym
+            let before = st.blocks[..i].iter().rev().find(|b| !b.data.pinned).map(|b| b.widget.clone());
+            self.list.insert_child_after(widget, before.as_ref());
+        }
+        self.pins_scroll.set_visible(st.blocks.iter().any(|b| b.data.pinned));
+    }
+
+    /// Czyści bloki; przypięte zostają.
+    pub fn clear_blocks(&self) {
+        self.state.borrow_mut().blocks.retain(|b| {
+            if !b.data.pinned {
+                self.list.remove(&b.widget);
+            }
+            b.data.pinned
+        });
     }
 
     /// Szukanie w blokach: zostają te z pasującym tekstem. Zwraca ich liczbę.
@@ -533,8 +770,7 @@ impl Pane {
         self.entry.connect_activate(move |e| {
             if let Some(p) = w.upgrade() {
                 let cmd = e.text().to_string();
-                p.set_text("");
-                p.submit(&cmd);
+                p.submit_checked(&cmd);
             }
         });
         let w = Rc::downgrade(self);

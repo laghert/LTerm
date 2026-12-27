@@ -24,6 +24,9 @@ struct SearchState {
     current_idx: usize,
 }
 
+/// Pytanie o zgodę: treść, powód i co zrobić po „tak”.
+pub type PasteGuard = Box<dyn Fn(String, &'static str, Box<dyn Fn()>)>;
+
 #[derive(Clone)]
 pub struct TerminalView {
     /// Numer okienka, unikalny w całym procesie.
@@ -52,6 +55,7 @@ pub struct TerminalView {
     on_exit: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_bell: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_command_done: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+    on_risky_paste: Rc<RefCell<Option<PasteGuard>>>,
     on_focused: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_shell: Rc<RefCell<Option<Box<dyn Fn(ShellEvent)>>>>,
     /// Kiedy terminal ostatnio coś wypisał (status agenta).
@@ -184,6 +188,7 @@ impl TerminalView {
             on_exit: Rc::new(RefCell::new(None)),
             on_bell: Rc::new(RefCell::new(None)),
             on_command_done: Rc::new(RefCell::new(None)),
+            on_risky_paste: Rc::new(RefCell::new(None)),
             on_focused: Rc::new(RefCell::new(None)),
             on_shell: Rc::new(RefCell::new(None)),
             last_output: Rc::new(Cell::new(std::time::Instant::now())),
@@ -202,6 +207,10 @@ impl TerminalView {
 
     pub fn set_on_command_done<F: Fn() + 'static>(&self, cb: F) {
         *self.on_command_done.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_on_risky_paste(&self, cb: impl Fn(String, &'static str, Box<dyn Fn()>) + 'static) {
+        *self.on_risky_paste.borrow_mut() = Some(Box::new(cb));
     }
 
     pub fn set_on_shell<F: Fn(ShellEvent) + 'static>(&self, cb: F) {
@@ -258,24 +267,41 @@ impl TerminalView {
 
     pub fn paste_clipboard(&self) {
         let session = self.session.clone();
+        let guard = self.on_risky_paste.clone();
         if let Some(display) = gdk::Display::default() {
             display.clipboard().read_text_async(
                 None::<&gtk4::gio::Cancellable>,
                 move |res| {
-                    if let Ok(Some(text)) = res {
-                        let bracketed = {
-                            let term = session.term.lock();
-                            term.mode().contains(TermMode::BRACKETED_PASTE)
-                        };
-                        if bracketed {
-                            let mut bytes = Vec::with_capacity(text.len() + 12);
-                            bytes.extend_from_slice(b"\x1b[200~");
-                            bytes.extend_from_slice(text.as_bytes());
-                            bytes.extend_from_slice(b"\x1b[201~");
-                            session.write_bytes(&bytes);
-                        } else {
-                            session.write_bytes(text.as_bytes());
+                    let Ok(Some(text)) = res else { return };
+                    let text = text.to_string();
+                    let bracketed = session.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+                    // bez nawiasowania każdy wiersz uruchamia się od razu
+                    let reason = if !bracketed && text.trim_end_matches('\n').contains('\n')
+                        || !bracketed && text.ends_with('\n')
+                    {
+                        Some("wklejane wiersze uruchomią się od razu")
+                    } else if !session.has_foreground_process() {
+                        crate::extras::dangerous(&text)
+                    } else {
+                        None
+                    };
+                    let send = {
+                        let (session, text) = (session.clone(), text.clone());
+                        move || {
+                            if session.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+                                let mut bytes = Vec::with_capacity(text.len() + 12);
+                                bytes.extend_from_slice(b"\x1b[200~");
+                                bytes.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+                                bytes.extend_from_slice(b"\x1b[201~");
+                                session.write_bytes(&bytes);
+                            } else {
+                                session.write_bytes(text.as_bytes());
+                            }
                         }
+                    };
+                    match (reason, guard.borrow().as_ref()) {
+                        (Some(reason), Some(ask)) => ask(text, reason, Box::new(send)),
+                        _ => send(),
                     }
                 },
             );
@@ -847,7 +873,7 @@ impl TerminalView {
             }
             if ctrl_held_click.get() {
                 if let Some((_, _, _, target)) = hovered_click.borrow().clone() {
-                    open_link(&target, session.current_working_dir().as_deref());
+                    open_link(&target, session.current_working_dir().as_deref(), &config.borrow().editor_command);
                     return;
                 }
             }
@@ -1655,6 +1681,15 @@ fn detect_link_at(session: &TerminalSession, point: Point) -> Option<(i32, usize
     }
 }
 
+/// Edytor okienkowy z obsługą numeru wiersza, jeśli któryś jest.
+fn default_editor() -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    [("code", "code -g {file}:{line}"), ("kate", "kate -l {line} {file}"), ("zed", "zed {file}:{line}")]
+        .iter()
+        .find(|(p, _)| std::env::split_paths(&path).any(|d| d.join(p).is_file()))
+        .map(|(_, t)| t.to_string())
+}
+
 fn strip_line_col_suffix(s: &str) -> &str {
     let mut cur = s;
     for _ in 0..2 {
@@ -1671,7 +1706,7 @@ fn strip_line_col_suffix(s: &str) -> &str {
     cur
 }
 
-fn open_link(target: &str, cwd: Option<&std::path::Path>) {
+pub fn open_link(target: &str, cwd: Option<&std::path::Path>, editor: &str) {
     if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("file://") {
         let _ = gtk4::gio::AppInfo::launch_default_for_uri(
             target,
@@ -1692,6 +1727,19 @@ fn open_link(target: &str, cwd: Option<&std::path::Path>) {
         } else {
             clean.to_string()
         };
-        let _ = std::process::Command::new("xdg-open").arg(path_str).spawn();
+        let line = target[clean.len()..].split(':').nth(1).and_then(|n| n.parse().ok());
+        let template = if !editor.trim().is_empty() {
+            editor.to_string()
+        } else {
+            line.and_then(|_| default_editor()).unwrap_or_default()
+        };
+        let argv = crate::extras::editor_command(&template, &path_str, line)
+            .unwrap_or_else(|| vec!["xdg-open".into(), path_str.clone()]);
+        if let Some((program, args)) = argv.split_first() {
+            // czekamy w tle, żeby nie zostawiać procesów zombie
+            if let Ok(mut child) = std::process::Command::new(program).args(args).spawn() {
+                std::thread::spawn(move || child.wait());
+            }
+        }
     }
 }

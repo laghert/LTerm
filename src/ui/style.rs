@@ -56,6 +56,9 @@ window.lterm.maximized, window.lterm.fullscreen {{ border-radius: 0; }}
 .lt-block {{ padding: 12px 20px 14px; border-top: 1px solid alpha(@lt_fg, 0.09); }}
 .lt-block.lt-failed {{ background: alpha({red}, 0.07); box-shadow: inset 3px 0 0 {red}; }}
 .lt-cmd {{ font-weight: bold; margin-bottom: 2px; }}
+.lt-pins {{ border-bottom: 2px solid alpha(@lt_accent, 0.5); }}
+.lt-ssh {{ padding: 3px 12px; font-size: 12px; }}
+.lt-block link {{ color: @lt_accent; }}
 .lt-input {{ background: {side}; border-top: 1px solid alpha(@lt_fg, 0.12); padding: 10px 20px 14px; min-height: 58px; }}
 .lt-chip {{ border: 1px solid alpha(@lt_fg, 0.14); border-radius: 7px; padding: 2px 9px; font-size: 12px; }}
 entry.lt-entry, entry.lt-entry:focus-within {{ background: none; border: none; box-shadow: none; outline: none; padding: 0; min-height: 24px; color: @lt_fg; caret-color: @lt_accent; }}

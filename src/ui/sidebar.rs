@@ -32,6 +32,7 @@ pub struct Callbacks {
     pub select: Box<dyn Fn(u32)>,
     pub close: Box<dyn Fn(u32)>,
     pub answer: Box<dyn Fn(u32, String, Answer)>,
+    pub changes: Box<dyn Fn(u32)>,
 }
 
 /// Karta prośby o zgodę pod kartą agenta.
@@ -103,6 +104,17 @@ fn row(item: &Item, cb: &Rc<Callbacks>) -> gtk4::Button {
         dot.set_tooltip_text(Some(tip));
     }
     line.append(&dot);
+    if item.agent {
+        let changes = gtk4::Button::builder()
+            .icon_name("document-properties-symbolic")
+            .tooltip_text("Zmiany w repozytorium")
+            .focus_on_click(false)
+            .css_classes(["lt-icon"])
+            .build();
+        let (c, id) = (cb.clone(), item.id);
+        changes.connect_clicked(move |_| (c.changes)(id));
+        line.append(&changes);
+    }
     let close = gtk4::Button::builder()
         .icon_name("window-close-symbolic")
         .tooltip_text("Zamknij kartę")

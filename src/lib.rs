@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod ask;
 pub mod config;
+pub mod extras;
 pub mod input;
 pub mod renderer;
 pub mod terminal;

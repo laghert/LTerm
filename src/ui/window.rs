@@ -11,13 +11,14 @@ use gtk4::{gdk, gio, glib, pango};
 use crate::agents;
 use crate::ask::{self, Answer};
 use crate::config::Config;
+use crate::extras::{self, Layout};
 use crate::input::{self, History};
 use crate::themes::Theme;
-use crate::ui::pane::Pane;
+use crate::ui::pane::{Pane, Request};
 use crate::ui::sheet::{Sheets, card};
 use crate::ui::sidebar::{self, Status};
 use crate::ui::terminal_view::TerminalView;
-use crate::ui::{palette, preferences, style};
+use crate::ui::{dialogs, palette, preferences, style};
 
 #[derive(Clone)]
 pub struct LaunchOptions {
@@ -97,6 +98,8 @@ const ACTIONS: &[(&str, &[&str], &str)] = &[
     ("Szukaj", &["<Ctrl><Shift>f"], "search"),
     ("Wyczyść bloki", &["<Ctrl><Shift>k"], "clear-blocks"),
     ("Zapisz historię terminala…", &["<Ctrl><Shift>s"], "save-scrollback"),
+    ("Historia poleceń…", &["<Ctrl><Shift>h"], "history"),
+    ("Zmiany w repozytorium…", &["<Ctrl><Shift>g"], "git-changes"),
     ("Paleta poleceń", &["<Ctrl><Shift>p"], "command-palette"),
     ("Ustawienia", &["<Ctrl>comma"], "preferences"),
     ("Powiększ", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"], "zoom-in"),
@@ -225,15 +228,15 @@ impl LTermWindow {
         });
 
         let restored = if cfg.restore_session && opts.command.is_none() && opts.working_dir.is_none() {
-            Config::load_session()
+            extras::load_session()
         } else {
             Vec::new()
         };
         if restored.is_empty() {
             win.add_tab(opts.working_dir, opts.command);
         } else {
-            for dir in restored {
-                win.add_tab(Some(dir), None);
+            for layout in restored {
+                win.restore_tab(layout);
             }
         }
 
@@ -255,8 +258,7 @@ impl LTermWindow {
                     cfg.window_height = win.window.height();
                     let _ = cfg.save();
                 }
-                let cwds: Vec<PathBuf> = win.tabs.borrow().iter().filter_map(|t| t.pane()?.view.session.current_working_dir()).collect();
-                Config::save_session(&cwds);
+                win.save_session();
                 win.tabs.borrow_mut().clear();
             }
             glib::Propagation::Proceed
@@ -317,12 +319,24 @@ impl LTermWindow {
             }
         });
         let w = Rc::downgrade(self);
+        let integrated = pane.view.session.integrated;
         pane.view.set_on_command_done(move || {
             if let Some(w) = w.upgrade() {
-                if !w.window.is_active() {
+                // przy blokach powiadamiamy po nich, z nazwą polecenia
+                if !integrated && !w.window.is_active() {
                     let n = gio::Notification::new("Polecenie zakończone");
                     w.app.send_notification(Some("lterm-done"), &n);
                 }
+            }
+        });
+        let w = Rc::downgrade(self);
+        pane.view.set_on_risky_paste(move |text, reason, send| {
+            if let Some(w) = w.upgrade() {
+                let focus = w.clone();
+                dialogs::confirm(&w.sheets, &format!("Wkleić? Uwaga: {reason}."), &text, "Wklej", move || {
+                    send();
+                    focus.focus_active();
+                });
             }
         });
         let w = Rc::downgrade(self);
@@ -332,17 +346,97 @@ impl LTermWindow {
             }
         });
         let w = Rc::downgrade(self);
-        pane.set_on_ask_agent(move |cwd, prompt| {
-            let (Some(w), Some(agent)) = (w.upgrade(), agents::installed()) else { return };
-            w.add_tab(Some(cwd), None);
-            if let Some(p) = w.active_pane() {
-                let quoted = format!("'{}'", prompt.replace('\'', "'\\''"));
-                if p.view.session.integrated {
-                    p.queue(format!("{agent} {quoted}"));
-                }
+        pane.set_on_request(move |request| {
+            if let Some(w) = w.upgrade() {
+                w.handle(tab_id, request);
             }
         });
         Some((id, pane))
+    }
+
+    fn handle(self: &Rc<Self>, tab_id: u32, request: Request) {
+        match request {
+            Request::AskAgent(cwd, prompt) => {
+                let Some(agent) = agents::installed() else { return };
+                self.add_tab(Some(cwd), None);
+                if let Some(p) = self.active_pane() {
+                    let quoted = format!("'{}'", prompt.replace('\'', "'\\''"));
+                    if p.view.session.integrated {
+                        p.queue(format!("{agent} {quoted}"));
+                    }
+                }
+            }
+            Request::Confirm { question, detail, yes } => {
+                let w = Rc::downgrade(self);
+                dialogs::confirm(&self.sheets, &question, &detail, "Uruchom", move || {
+                    yes();
+                    if let Some(w) = w.upgrade() {
+                        w.focus_active();
+                    }
+                });
+            }
+            Request::SaveSnippet(cmd) => dialogs::save_snippet(&self.sheets, cmd),
+            Request::Open(target, cwd) => {
+                let editor = self.config.borrow().editor_command.clone();
+                crate::ui::terminal_view::open_link(&target, Some(&cwd), &editor);
+            }
+            Request::Finished { cmd, exit, took } => {
+                let seen = self.window.is_active() && self.selected.get() == tab_id;
+                if !seen && self.config.borrow().notify_command_done {
+                    let title = if exit == 0 { "Polecenie zakończone" } else { "Polecenie zakończone błędem" };
+                    let n = gio::Notification::new(title);
+                    let first: String = cmd.lines().next().unwrap_or_default().chars().take(80).collect();
+                    n.set_body(Some(&format!("{first} · {}", input::duration(took))));
+                    self.app.send_notification(Some("lterm-done"), &n);
+                }
+            }
+        }
+    }
+
+    fn layout(&self, widget: &gtk4::Widget, tab: &Tab) -> Option<Layout> {
+        if let Some(paned) = widget.downcast_ref::<gtk4::Paned>() {
+            let a = self.layout(&paned.start_child()?, tab)?;
+            let b = self.layout(&paned.end_child()?, tab)?;
+            let vertical = paned.orientation() == gtk4::Orientation::Vertical;
+            return Some(Layout::Split { vertical, a: Box::new(a), b: Box::new(b) });
+        }
+        let pane = &tab.panes.iter().find(|p| p.1.root.upcast_ref::<gtk4::Widget>() == widget)?.1;
+        let blocks = if self.config.borrow().restore_session { pane.saved_blocks() } else { Vec::new() };
+        Some(Layout::Pane { cwd: pane.cwd(), blocks })
+    }
+
+    fn save_session(&self) {
+        let tabs: Vec<Layout> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| self.layout(&t.root.first_child()?, t))
+            .collect();
+        extras::save_session(&tabs);
+    }
+
+    fn restore_tab(self: &Rc<Self>, layout: Layout) {
+        let dir = |p: &std::path::Path| p.is_dir().then(|| p.to_path_buf());
+        self.add_tab(dir(layout.first_cwd()), None);
+        if let Some(pane) = self.active_pane() {
+            self.restore_layout(layout, pane);
+        }
+    }
+
+    fn restore_layout(self: &Rc<Self>, layout: Layout, pane: Rc<Pane>) {
+        match layout {
+            Layout::Pane { blocks, .. } => pane.restore_blocks(blocks),
+            Layout::Split { vertical, a, b } => {
+                let orientation = if vertical { gtk4::Orientation::Vertical } else { gtk4::Orientation::Horizontal };
+                let cwd = b.first_cwd().to_path_buf();
+                let cwd = if cwd.is_dir() { cwd } else { pane.cwd() };
+                let other = self.split_pane(&pane, orientation, cwd);
+                self.restore_layout(*a, pane);
+                if let Some(other) = other {
+                    self.restore_layout(*b, other);
+                }
+            }
+        }
     }
 
     pub fn add_tab(self: &Rc<Self>, cwd: Option<PathBuf>, command: Option<Vec<String>>) {
@@ -396,11 +490,15 @@ impl LTermWindow {
     }
 
     fn split(self: &Rc<Self>, orientation: gtk4::Orientation) {
-        let tab_id = self.selected.get();
         let Some(active) = self.active_pane() else { return };
-        let Some((id, pane)) = self.create_pane(tab_id, Some(active.cwd()), None, None) else { return };
+        self.split_pane(&active, orientation, active.cwd());
+    }
+
+    fn split_pane(self: &Rc<Self>, active: &Rc<Pane>, orientation: gtk4::Orientation, cwd: PathBuf) -> Option<Rc<Pane>> {
+        let tab_id = self.selected.get();
+        let (id, pane) = self.create_pane(tab_id, Some(cwd), None, None)?;
         let old = active.root.clone().upcast::<gtk4::Widget>();
-        let Some(parent) = old.parent() else { return };
+        let parent = old.parent()?;
         let paned = gtk4::Paned::new(orientation);
         paned.set_hexpand(true);
         paned.set_vexpand(true);
@@ -428,6 +526,7 @@ impl LTermWindow {
             t.active = id;
         }
         pane.focus();
+        Some(pane)
     }
 
     fn close_pane(self: &Rc<Self>, tab_id: u32, pane_id: u32) {
@@ -532,6 +631,17 @@ impl LTermWindow {
             tabs.iter_mut()
                 .filter_map(|t| {
                     let pane = t.pane()?.clone();
+                    for (_, p) in &t.panes {
+                        let host = p.view.session.foreground_pid().and_then(|pid| extras::ssh_host(&extras::process_args(pid)));
+                        match &host {
+                            Some(host) => {
+                                let cfg = self.config.borrow();
+                                let color = cfg.ssh_hosts.iter().find(|h| &h.host == host).map_or("#f5a97f", |h| h.color.as_str());
+                                p.show_ssh(Some((host, color)));
+                            }
+                            None => p.show_ssh(None),
+                        }
+                    }
                     let session = &pane.view.session;
                     let agent = session.foreground_pid().and_then(agents::detect);
                     if t.agent.is_some() && agent.is_none() && t.id != selected {
@@ -584,6 +694,16 @@ impl LTermWindow {
         if let Some(t) = items.iter().find(|i| i.selected) {
             self.window.set_title(Some(&format!("{} — LTerm", t.title)));
         }
+        let waiting = items.iter().any(|i| {
+            i.agent
+                && i.status == Status::Waiting
+                && i.ask.is_none()
+                && self.shown.borrow().iter().any(|o| o.id == i.id && o.status == Status::Working)
+        });
+        if waiting && !self.window.is_active() && self.config.borrow().notify_command_done {
+            let n = gio::Notification::new("Agent czeka na Ciebie");
+            self.app.send_notification(Some("lterm-agent"), &n);
+        }
         if *self.shown.borrow() == items {
             return;
         }
@@ -592,7 +712,7 @@ impl LTermWindow {
             let n = gio::Notification::new("Claude czeka na zgodę");
             self.app.send_notification(Some("lterm-ask"), &n);
         }
-        let (w1, w2, w3) = (Rc::downgrade(self), Rc::downgrade(self), Rc::downgrade(self));
+        let (w1, w2, w3, w4) = (Rc::downgrade(self), Rc::downgrade(self), Rc::downgrade(self), Rc::downgrade(self));
         let cb = Rc::new(sidebar::Callbacks {
             // Po powrocie z obsługi kliknięcia: lista zaraz się przebuduje.
             select: Box::new(move |id| {
@@ -619,6 +739,13 @@ impl LTermWindow {
                         w.refresh();
                     }
                 });
+            }),
+            changes: Box::new(move |id| {
+                let Some(w) = w4.upgrade() else { return };
+                let dir = w.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| Some(t.pane()?.cwd()));
+                if let Some(dir) = dir {
+                    dialogs::changes(&w.sheets, dir);
+                }
             }),
         });
         sidebar::fill(&self.tab_list, &items, &cb);
@@ -750,6 +877,18 @@ impl LTermWindow {
                 }),
             });
         }
+        for snippet in extras::load_snippets() {
+            let w = Rc::downgrade(self);
+            entries.push(palette::Entry {
+                title: format!("Snippet: {}", snippet.name),
+                hint: String::new(),
+                run: Rc::new(move || {
+                    let Some(w) = w.upgrade() else { return };
+                    let Some(p) = w.active_pane() else { return };
+                    dialogs::use_snippet(&w.sheets, snippet.clone(), move |cmd| p.insert(cmd));
+                }),
+            });
+        }
         for theme in Theme::all_themes() {
             let (w, id) = (Rc::downgrade(self), theme.id.clone());
             entries.push(palette::Entry {
@@ -822,6 +961,16 @@ impl LTermWindow {
                 });
             }
             "command-palette" => self.open_palette(),
+            "history" => {
+                let Some(p) = self.active_pane() else { return };
+                let target = p.clone();
+                dialogs::history(&self.sheets, p.cwd(), move |cmd| target.insert(cmd));
+            }
+            "git-changes" => {
+                if let Some(p) = self.active_pane() {
+                    dialogs::changes(&self.sheets, p.cwd());
+                }
+            }
             "preferences" => {
                 let w = Rc::downgrade(self);
                 preferences::show(&self.sheets, self.config.clone(), Rc::new(move || {

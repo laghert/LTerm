@@ -1,3 +1,4 @@
+pub mod dialogs;
 pub mod palette;
 pub mod pane;
 pub mod preferences;

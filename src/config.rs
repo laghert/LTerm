@@ -29,6 +29,13 @@ pub struct Profile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshHost {
+    pub host: String,
+    /// `#rrggbb`
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub theme_id: String,
@@ -64,6 +71,10 @@ pub struct Config {
     pub show_tab_bar_single: bool,
     pub color_scheme: ColorSchemePreference,
     pub custom_shell: String,
+    /// Edytor dla `plik:wiersz`, np. `code -g {file}:{line}`. Puste: wykryj.
+    pub editor_command: String,
+    /// Kolory paska SSH dla wybranych serwerów.
+    pub ssh_hosts: Vec<SshHost>,
     pub profiles: Vec<Profile>,
     pub window_width: i32,
     pub window_height: i32,
@@ -106,6 +117,8 @@ impl Default for Config {
             show_tab_bar_single: false,
             color_scheme: ColorSchemePreference::Dark,
             custom_shell: String::new(),
+            editor_command: String::new(),
+            ssh_hosts: Vec::new(),
             profiles: vec![
                 Profile {
                     name: "Default".to_string(),
@@ -232,56 +245,6 @@ impl Config {
         self.scrollback_lines = self.scrollback_lines.clamp(500, 200_000);
         self.scroll_multiplier = self.scroll_multiplier.clamp(0.5, 12.0);
         self.cursor_blink_ms = self.cursor_blink_ms.clamp(150, 2000);
-    }
-
-    pub fn session_path() -> PathBuf {
-        let mut dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        dir.push("lterm");
-        dir.push("session.toml");
-        dir
-    }
-
-    pub fn save_session(cwds: &[PathBuf]) {
-        let path = Self::session_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        #[derive(Serialize)]
-        struct SessionFile<'a> {
-            tabs: Vec<String>,
-            #[serde(skip)]
-            _marker: std::marker::PhantomData<&'a ()>,
-        }
-        let tabs: Vec<String> = cwds
-            .iter()
-            .filter_map(|p| p.to_str().map(|s| s.to_string()))
-            .collect();
-        let data = SessionFile {
-            tabs,
-            _marker: std::marker::PhantomData,
-        };
-        if let Ok(s) = toml::to_string_pretty(&data) {
-            let _ = fs::write(path, s);
-        }
-    }
-
-    pub fn load_session() -> Vec<PathBuf> {
-        #[derive(Deserialize)]
-        struct SessionFile {
-            tabs: Vec<String>,
-        }
-        let path = Self::session_path();
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(data) = toml::from_str::<SessionFile>(&raw) {
-                return data
-                    .tabs
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .filter(|p| p.exists())
-                    .collect();
-            }
-        }
-        Vec::new()
     }
 
     pub fn refresh_theme_cache(&mut self) {
