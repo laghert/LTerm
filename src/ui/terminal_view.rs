@@ -257,29 +257,66 @@ impl TerminalView {
     }
 
     pub fn paste_clipboard(&self) {
+        self.paste_from(false);
+    }
+
+    pub fn paste_primary(&self) {
+        self.paste_from(true);
+    }
+
+    fn paste_from(&self, primary: bool) {
         let session = self.session.clone();
-        if let Some(display) = gdk::Display::default() {
-            display.clipboard().read_text_async(
-                None::<&gtk4::gio::Cancellable>,
-                move |res| {
-                    if let Ok(Some(text)) = res {
-                        let bracketed = {
-                            let term = session.term.lock();
-                            term.mode().contains(TermMode::BRACKETED_PASTE)
-                        };
-                        if bracketed {
-                            let mut bytes = Vec::with_capacity(text.len() + 12);
-                            bytes.extend_from_slice(b"\x1b[200~");
-                            bytes.extend_from_slice(text.as_bytes());
-                            bytes.extend_from_slice(b"\x1b[201~");
-                            session.write_bytes(&bytes);
-                        } else {
-                            session.write_bytes(text.as_bytes());
-                        }
+        let gl_area = self.gl_area.clone();
+        let Some(display) = gdk::Display::default() else { return };
+        let clip = if primary {
+            display.primary_clipboard()
+        } else {
+            display.clipboard()
+        };
+        clip.read_text_async(
+            None::<&gtk4::gio::Cancellable>,
+            move |res| {
+                if let Ok(Some(text)) = res {
+                    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                    let bracketed = {
+                        let term = session.term.lock();
+                        term.mode().contains(TermMode::BRACKETED_PASTE)
+                    };
+                    if bracketed {
+                        let mut bytes = Vec::with_capacity(text.len() + 12);
+                        bytes.extend_from_slice(b"\x1b[200~");
+                        bytes.extend_from_slice(text.as_bytes());
+                        bytes.extend_from_slice(b"\x1b[201~");
+                        session.write_bytes(&bytes);
+                    } else {
+                        session.write_bytes(normalized.as_bytes());
                     }
-                },
-            );
-        }
+                    gl_area.queue_render();
+                } else if primary {
+                    // Fallback do głównego schowka, jeśli primary selection jest pusty
+                    let s2 = session.clone();
+                    let g2 = gl_area.clone();
+                    if let Some(d) = gdk::Display::default() {
+                        d.clipboard().read_text_async(None::<&gtk4::gio::Cancellable>, move |r2| {
+                            if let Ok(Some(text)) = r2 {
+                                let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                                let bracketed = s2.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+                                if bracketed {
+                                    let mut bytes = Vec::with_capacity(text.len() + 12);
+                                    bytes.extend_from_slice(b"\x1b[200~");
+                                    bytes.extend_from_slice(text.as_bytes());
+                                    bytes.extend_from_slice(b"\x1b[201~");
+                                    s2.write_bytes(&bytes);
+                                } else {
+                                    s2.write_bytes(normalized.as_bytes());
+                                }
+                                g2.queue_render();
+                            }
+                        });
+                    }
+                }
+            },
+        );
     }
 
     pub fn select_all(&self) {
@@ -769,6 +806,14 @@ impl TerminalView {
                 }
             }
 
+            // Shift+Insert / XF86Paste
+            if (shift && !ctrl && !alt && matches!(keyval, gdk::Key::Insert | gdk::Key::KP_Insert))
+                || keyval == gdk::Key::Paste
+            {
+                view_clone.paste_clipboard();
+                return glib::Propagation::Stop;
+            }
+
             // Shift+PageUp / PageDown scrollback
             if shift && !ctrl && !alt {
                 if keyval == gdk::Key::Page_Up {
@@ -839,7 +884,7 @@ impl TerminalView {
             }
 
             if button == gdk::BUTTON_MIDDLE {
-                view_for_press.paste_clipboard();
+                view_for_press.paste_primary();
                 return;
             }
             if button != gdk::BUTTON_PRIMARY {
